@@ -1,0 +1,5 @@
+Package {
+    name: "blood-bot"
+    version: "0.1.0"
+    entry: "bloodbot.main"
+}

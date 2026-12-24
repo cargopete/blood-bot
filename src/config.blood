@@ -1,0 +1,303 @@
+namespace bloodbot
+
+/// Money is held in integer micro-euros so cap boundaries are exact.
+priv const MICRO: u64 = 1_000_000
+
+/// Upper bound on any money value (in euros) and on `inflight`; keeps arithmetic inside u64.
+priv const LIMIT: u64 = 1_000_000
+
+@derive(Copy, Eq)
+pub enum Breaker {
+    Closed
+    Open
+    HalfOpen
+}
+
+pub struct Provider {
+    name: str
+    enabled: bool
+    cap: u64
+    stop_ppm: u64
+    hold: u64
+    spent: u64
+    inflight: u64
+    breaker: Breaker
+    cooldown_until: u64
+    forbidden: Vec<str>
+}
+
+pub struct KindOrder {
+    kind: str
+    providers: Vec<str>
+}
+
+pub struct Config {
+    providers: Vec<Provider>
+    orders: Vec<KindOrder>
+}
+
+/// Any problem with the config. The caller must refuse to route (fail closed).
+pub struct ConfigError {
+    line: u64
+    msg: str
+}
+
+priv struct Entry {
+    line: u64
+    section: str
+    key: str
+    value: str
+}
+
+priv fn bad(line: u64, msg: str) fails { ConfigError } {
+    fail ConfigError { line: line, msg: msg.clone() }
+}
+
+priv fn is_provider_section(section: str) -> bool {
+    section == "providers.claude" || section == "providers.codex" || section == "providers.deepseek" ||
+        section == "providers.kimi" || section == "providers.grok"
+}
+
+priv fn is_kind(s: str) -> bool {
+    s == "code" || s == "plan" || s == "review" || s == "research" || s == "bulk" || s == "quick"
+}
+
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+/// Drops a trailing `#` comment that is not inside a double-quoted string.
+priv fn strip_comment(line: str) -> str {
+    let quoted = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '"' {
+            quoted = !quoted
+        } else if c == '#' && !quoted {
+            let head: view str = line[0..i]
+            return head.trim().clone()
+        }
+    }
+    line.trim().clone()
+}
+
+priv fn entries(text: str) -> Vec<Entry> fails { ConfigError } {
+    let out: Vec<Entry> = []
+    let section: str = ""
+    let sections: Vec<str> = []
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let line = strip_comment(raw)
+        if line.len() == 0 { continue }
+        if line.starts_with("[") {
+            if !line.ends_with("]") { bad(n, "unterminated section header")? }
+            let name: view str = line[1..line.len() - 1]
+            section = name.trim().clone()
+            if sections.contains(section) { bad(n, "duplicate section")? }
+            sections.push(section.clone())
+            if section != "order" && !(section.starts_with("providers.") && is_provider_section(section)) {
+                bad(n, "unknown section or provider")?
+            }
+            // A marker with an empty key, so a section without keys is still validated.
+            out.push(Entry { line: n, section: section.clone(), key: "", value: "" })
+            continue
+        }
+        let eq = try {
+            line.find("=")?
+        } catch {
+            NotFound { .. } => line.len(),
+        }
+        if eq == line.len() { bad(n, "expected key = value")? }
+        if section.len() == 0 { bad(n, "key outside a section")? }
+        let k: view str = line[0..eq]
+        let v: view str = line[eq + 1..line.len()]
+        let key: str = k.trim().clone()
+        let value: str = v.trim().clone()
+        if key.len() == 0 || value.len() == 0 { bad(n, "empty key or value")? }
+        for e in out {
+            if e.section == section && e.key == key { bad(n, "duplicate key")? }
+        }
+        out.push(Entry { line: n, section: section.clone(), key: key, value: value })
+    }
+    out
+}
+
+/// A plain non-negative decimal with at most six fraction digits, scaled by one million.
+priv fn parse_micro(s: str, line: u64) -> u64 fails { ConfigError } {
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let scale: u64 = MICRO
+    let digits: u64 = 0
+    let dot = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            let d = (c - '0').to_u64()
+            digits += 1
+            if dot {
+                if scale == 1 { bad(line, "more than six decimals")? }
+                scale = scale / 10
+                frac += d * scale
+            } else {
+                whole = whole * 10 + d
+                if whole > LIMIT { bad(line, "number too large")? }
+            }
+        } else if c == '.' && !dot && digits > 0 && i + 1 < s.len() {
+            dot = true
+        } else {
+            bad(line, "not a non-negative decimal number")?
+        }
+    }
+    if digits == 0 { bad(line, "empty number")? }
+    whole * MICRO + frac
+}
+
+priv fn parse_uint(s: str, line: u64, max: u64) -> u64 fails { ConfigError } {
+    if s.len() == 0 || s.len() > 18 { bad(line, "not an unsigned integer")? }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { bad(line, "not an unsigned integer")? }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n > max { bad(line, "integer too large")? }
+    n
+}
+
+priv fn parse_bool(s: str, line: u64) -> bool fails { ConfigError } {
+    if s != "true" && s != "false" { bad(line, "expected true or false")? }
+    s == "true"
+}
+
+/// A double-quoted ASCII string without escapes.
+priv fn parse_string(s: str, line: u64) -> str fails { ConfigError } {
+    if s.len() < 2 || !s.starts_with("\"") || !s.ends_with("\"") { bad(line, "expected a quoted string")? }
+    let inner: view str = s[1..s.len() - 1]
+    if inner.contains("\"") || inner.contains("\\") { bad(line, "escapes and inner quotes are not supported")? }
+    if !is_ascii(inner) { bad(line, "string must be ASCII")? }
+    inner.to_owned()
+}
+
+/// A single-line array of quoted strings. Items must not contain commas.
+priv fn parse_list(s: str, line: u64) -> Vec<str> fails { ConfigError } {
+    if s.len() < 2 || !s.starts_with("[") || !s.ends_with("]") { bad(line, "expected a [..] array")? }
+    let body: view str = s[1..s.len() - 1]
+    let inner: str = body.trim().clone()
+    let out: Vec<str> = []
+    if inner.len() == 0 { return out }
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        let item: str = parts[i].trim().clone()
+        // A single trailing comma is allowed.
+        if item.len() == 0 && i + 1 == parts.len() && i > 0 { continue }
+        out.push(parse_string(item, line)?)
+    }
+    out
+}
+
+priv fn field(es: Vec<Entry>, section: str, key: str) -> u64 fails { ConfigError } {
+    for i in 0..es.len() {
+        if es[i].section == section && es[i].key == key { return i }
+    }
+    fail ConfigError { line: 0, msg: "missing field $key in [$section]" }
+}
+
+priv fn known_provider_key(k: str) -> bool {
+    k == "enabled" || k == "cap_eur" || k == "stop_frac" || k == "hold_eur" || k == "spent_eur" ||
+        k == "inflight" || k == "breaker_state" || k == "cooldown_until" || k == "forbidden_for"
+}
+
+priv fn build_provider(es: Vec<Entry>, section: str, name: str) -> Provider fails { ConfigError } {
+    let e = field(es, section, "enabled")?
+    let enabled = parse_bool(es[e].value, es[e].line)?
+    let c = field(es, section, "cap_eur")?
+    let cap = parse_micro(es[c].value, es[c].line)?
+    let s = field(es, section, "stop_frac")?
+    let stop_ppm = parse_micro(es[s].value, es[s].line)?
+    if stop_ppm > MICRO { bad(es[s].line, "stop_frac must be between 0 and 1")? }
+    let h = field(es, section, "hold_eur")?
+    let hold = parse_micro(es[h].value, es[h].line)?
+    let p = field(es, section, "spent_eur")?
+    let spent = parse_micro(es[p].value, es[p].line)?
+    let i = field(es, section, "inflight")?
+    let inflight = parse_uint(es[i].value, es[i].line, LIMIT)?
+    let b = field(es, section, "breaker_state")?
+    let state = parse_string(es[b].value, es[b].line)?
+    let breaker = Breaker.Closed
+    if state == "open" {
+        breaker = Breaker.Open
+    } else if state == "half-open" {
+        breaker = Breaker.HalfOpen
+    } else if state != "closed" {
+        bad(es[b].line, "breaker_state must be closed, open or half-open")?
+    }
+    let u = field(es, section, "cooldown_until")?
+    let cooldown = parse_uint(es[u].value, es[u].line, 999_999_999_999_999_999)?
+    let f = field(es, section, "forbidden_for")?
+    let patterns = parse_list(es[f].value, es[f].line)?
+    let forbidden: Vec<str> = []
+    for pat in patterns {
+        // A pattern with a space or a glob would never match, silently disabling the guard.
+        if !valid_pattern(pat) { bad(es[f].line, "forbidden_for patterns take only letters, digits, - _ . and /")? }
+        forbidden.push(std.text.ascii_lower_str(pat))
+    }
+    Provider {
+        name: name.clone(),
+        enabled: enabled,
+        cap: cap,
+        stop_ppm: stop_ppm,
+        hold: hold,
+        spent: spent,
+        inflight: inflight,
+        breaker: breaker,
+        cooldown_until: cooldown,
+        forbidden: forbidden,
+    }
+}
+
+/// Only characters that can occur in `owner/repo`.
+priv fn valid_pattern(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '/'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parses the router config. Unknown sections or keys, duplicates and missing fields are errors.
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let es = entries(text)?
+    let providers: Vec<Provider> = []
+    let seen: Vec<str> = []
+    for e in es {
+        if e.section == "order" { continue }
+        let tail: view str = e.section[10..e.section.len()]
+        let name: str = tail.to_owned()
+        if e.key.len() > 0 && !known_provider_key(e.key) { bad(e.line, "unknown provider key")? }
+        if seen.contains(name) { continue }
+        providers.push(build_provider(es, e.section, name)?)
+        seen.push(name)
+    }
+    if providers.len() == 0 { bad(0, "no providers configured")? }
+    let orders: Vec<KindOrder> = []
+    for e in es {
+        if e.section != "order" || e.key.len() == 0 { continue }
+        if !is_kind(e.key) { bad(e.line, "unknown order kind")? }
+        let list = parse_list(e.value, e.line)?
+        let used: Vec<str> = []
+        for name in list {
+            if !seen.contains(name) { bad(e.line, "order names a provider that has no section")? }
+            if used.contains(name) { bad(e.line, "provider listed twice in order")? }
+            used.push(name.clone())
+        }
+        orders.push(KindOrder { kind: e.key.clone(), providers: list })
+    }
+    Config { providers: providers, orders: orders }
+}

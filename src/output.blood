@@ -1,0 +1,77 @@
+namespace bloodbot
+
+/// Appends micro-euros as a decimal number with no trailing zeros (`12.5`, `0`).
+priv fn push_money(mut out: std.bytes.Bytes, micro: u64) {
+    out.push_u64(micro / 1_000_000)
+    let frac = micro % 1_000_000
+    if frac == 0 { return }
+    out.push_byte('.')
+    let scale: u64 = 100_000
+    while frac > 0 {
+        out.push_u64(frac / scale)
+        frac = frac % scale
+        scale = scale / 10
+    }
+}
+
+priv fn text_of(move b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "{\"error\":\"non_utf8_output\"}",
+    }
+}
+
+/// The `route` result as one JSON object.
+pub fn decision_json(d: Decision) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"provider\":")
+    if d.provider.len() == 0 { o.push_str("null") } else { std.json.push_str(mut o, d.provider) }
+    o.push_str(",\"reason\":")
+    std.json.push_str(mut o, d.reason)
+    o.push_str(",\"headroom\":")
+    if d.provider.len() == 0 { o.push_str("null") } else { push_money(mut o, d.headroom) }
+    o.push_str(",\"breaker\":")
+    if d.provider.len() == 0 { o.push_str("null") } else { std.json.push_str(mut o, d.breaker) }
+    o.push_str(",\"skipped\":[")
+    for i in 0..d.skipped.len() {
+        if i > 0 { o.push_byte(',') }
+        o.push_str("{\"provider\":")
+        std.json.push_str(mut o, d.skipped[i].provider)
+        o.push_str(",\"reason\":")
+        std.json.push_str(mut o, d.skipped[i].reason)
+        o.push_byte('}')
+    }
+    o.push_str("]}")
+    text_of(move o)
+}
+
+/// The `status` result: the stored ledger per provider.
+pub fn status_json(cfg: Config) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"providers\":[")
+    for i in 0..cfg.providers.len() {
+        if i > 0 { o.push_byte(',') }
+        o.push_str("{\"provider\":")
+        std.json.push_str(mut o, cfg.providers[i].name)
+        o.push_str(if cfg.providers[i].enabled { ",\"enabled\":true" } else { ",\"enabled\":false" })
+        o.push_str(",\"cap_eur\":")
+        push_money(mut o, cfg.providers[i].cap)
+        o.push_str(",\"stop_eur\":")
+        push_money(mut o, stop_line(cfg.providers[i]))
+        o.push_str(",\"spent_eur\":")
+        push_money(mut o, cfg.providers[i].spent)
+        o.push_str(",\"inflight\":")
+        o.push_u64(cfg.providers[i].inflight)
+        o.push_str(",\"within_budget\":")
+        let fits = cfg.providers[i].cap > 0 && committed(cfg.providers[i]) <= stop_line(cfg.providers[i])
+        o.push_str(if fits { "true" } else { "false" })
+        o.push_str(",\"breaker_state\":")
+        std.json.push_str(mut o, breaker_name(cfg.providers[i].breaker))
+        o.push_str(",\"cooldown_until\":")
+        o.push_u64(cfg.providers[i].cooldown_until)
+        o.push_byte('}')
+    }
+    o.push_str("]}")
+    text_of(move o)
+}

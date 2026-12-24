@@ -1,0 +1,117 @@
+namespace bloodbot
+
+pub struct Skip {
+    provider: str
+    reason: str
+}
+
+pub struct Decision {
+    /// Empty when no provider is eligible.
+    provider: str
+    reason: str
+    /// Micro-euros left under the stop line after this call's hold.
+    headroom: u64
+    breaker: str
+    skipped: Vec<Skip>
+}
+
+pub struct RouteError {
+    msg: str
+}
+
+/// The stop line: `cap * stop_frac`, rounded down to a whole micro-euro.
+priv fn stop_line(p: Provider) -> u64 {
+    p.cap * p.stop_ppm / 1_000_000
+}
+
+/// Spend the ledger would reach if one more call were put in flight.
+priv fn committed(p: Provider) -> u64 {
+    p.spent + (p.inflight + 1) * p.hold
+}
+
+/// An open breaker becomes half-open once `now` reaches `cooldown_until`.
+priv fn effective_breaker(p: Provider, now: u64) -> Breaker {
+    if p.breaker is .Open && now >= p.cooldown_until { Breaker.HalfOpen } else { p.breaker }
+}
+
+priv fn breaker_name(b: Breaker) -> str {
+    match b {
+        Breaker.Closed => "closed",
+        Breaker.Open => "open",
+        Breaker.HalfOpen => "half-open",
+    }
+}
+
+/// Why the repo guard blocks `p`, or "" if it does not. `target` is lowercased.
+/// Without a repo name a guarded provider cannot be proven safe, so it is blocked.
+priv fn guard_reason(p: Provider, target: str, has_repo: bool) -> str {
+    for pat in p.forbidden {
+        if target.contains(pat) { return "forbidden_for:$pat" }
+    }
+    if !has_repo && p.forbidden.len() > 0 { return "forbidden_for:repo_unknown" }
+    ""
+}
+
+/// Why `p` may not take a call right now, or "" if it may.
+priv fn skip_reason(p: Provider, target: str, has_repo: bool, now: u64) -> str {
+    let guard = guard_reason(p, target, has_repo)
+    if guard.len() > 0 { return guard }
+    if !p.enabled { return "disabled" }
+    let b = effective_breaker(p, now)
+    if b is .Open { return "breaker_open" }
+    if b is .HalfOpen && p.inflight > 0 { return "half_open_trial_in_flight" }
+    if p.cap == 0 { return "cap_zero" }
+    if committed(p) > stop_line(p) { return "budget" }
+    ""
+}
+
+/// GitHub-style owner or repo name: non-empty ASCII letters, digits, `-`, `_` and `.`.
+priv fn valid_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn find_provider(cfg: Config, name: str) -> u64 fails { RouteError } {
+    for i in 0..cfg.providers.len() {
+        if cfg.providers[i].name == name { return i }
+    }
+    fail RouteError { msg: "order names unknown provider $name" }
+}
+
+/// Picks the first eligible provider in `order[kind]`. Pass `repo = ""` when unknown.
+/// Read-only: the caller owns the ledger and must record in-flight holds and breaker changes.
+pub fn route(cfg: Config, kind: str, owner: str, repo: str, now: u64) -> Decision fails { RouteError } {
+    if !valid_name(owner) { fail RouteError { msg: "invalid owner" } }
+    if repo.len() > 0 && !valid_name(repo) { fail RouteError { msg: "invalid repo" } }
+    let at = cfg.orders.len()
+    for i in 0..cfg.orders.len() {
+        if cfg.orders[i].kind == kind { at = i }
+    }
+    if at == cfg.orders.len() { fail RouteError { msg: "no order for kind $kind" } }
+    let joined: str = if repo.len() > 0 { "$owner/$repo" } else { owner.clone() }
+    let target = std.text.ascii_lower_str(joined)
+    let skipped: Vec<Skip> = []
+    for name in cfg.orders[at].providers {
+        let i = find_provider(cfg, name)?
+        let why = skip_reason(cfg.providers[i], target, repo.len() > 0, now)
+        if why.len() > 0 {
+            skipped.push(Skip { provider: name.clone(), reason: why })
+            continue
+        }
+        let b = effective_breaker(cfg.providers[i], now)
+        return Decision {
+            provider: name.clone(),
+            reason: if b is .HalfOpen { "half_open_trial" } else { "first_eligible" },
+            headroom: stop_line(cfg.providers[i]) - committed(cfg.providers[i]),
+            breaker: breaker_name(b),
+            skipped: skipped,
+        }
+    }
+    Decision { provider: "", reason: "no_eligible_provider", headroom: 0, breaker: "", skipped: skipped }
+}
