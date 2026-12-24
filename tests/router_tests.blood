@@ -1,0 +1,253 @@
+namespace bloodbot
+
+/// A healthy provider section: cap 10, stop at 9, hold 0.5, nothing spent.
+priv fn section(name: str, overrides: Vec<(str, str)>) -> str {
+    let defaults: Vec<(str, str)> = [
+        ("enabled", "true"),
+        ("cap_eur", "10"),
+        ("stop_frac", "0.9"),
+        ("hold_eur", "0.5"),
+        ("spent_eur", "0"),
+        ("inflight", "0"),
+        ("breaker_state", "\"closed\""),
+        ("cooldown_until", "0"),
+        ("forbidden_for", "[]"),
+    ]
+    let s: str = "[providers.$name]\n"
+    for pair in defaults {
+        let value: str = pair.1.clone()
+        for o in overrides {
+            if o.0 == pair.0 { value = o.1.clone() }
+        }
+        s.push(pair.0)
+        s.push(" = ")
+        s.push(value)
+        s.push("\n")
+    }
+    s
+}
+
+priv fn join(parts: Vec<str>) -> str {
+    std.text.join(parts, "")
+}
+
+priv fn with_order(sections: str, list: str) -> str {
+    "$sections[order]\ncode = $list\nquick = $list\n"
+}
+
+priv fn single(overrides: Vec<(str, str)>) -> str {
+    with_order(section("claude", overrides), "[\"claude\"]")
+}
+
+priv fn expect_config_error(text: str) {
+    let refused = try {
+        let _ = parse_config(text)?
+        false
+    } catch {
+        ConfigError { .. } => true,
+    }
+    assert refused
+}
+
+/// Routes `acme/app` for `code` and returns the JSON.
+priv fn ask(text: str, now: u64) -> str fails { ConfigError, RouteError } {
+    decision_json(route(parse_config(text)?, "code", "acme", "app", now)?)
+}
+
+test "parses all provider fields and order" {
+    let cfg = parse_config(with_order(
+        join([
+            section("claude", [("cap_eur", "12.345678"), ("forbidden_for", "[\"Acme/Secret\", \"vault\",]")]),
+            section("kimi", [("enabled", "false"), ("inflight", "3"), ("breaker_state", "\"half-open\"")]),
+        ]),
+        "[\"kimi\", \"claude\"]",
+    ))?
+    assert cfg.providers.len() == 2
+    assert cfg.providers[0].cap == 12_345_678
+    assert cfg.providers[0].stop_ppm == 900_000
+    assert cfg.providers[0].hold == 500_000
+    assert cfg.providers[0].forbidden.len() == 2
+    assert cfg.providers[0].forbidden[0] == "acme/secret"
+    assert cfg.providers[1].inflight == 3
+    assert !cfg.providers[1].enabled
+    assert cfg.providers[1].breaker is .HalfOpen
+    assert cfg.orders.len() == 2
+    assert cfg.orders[0].providers[0] == "kimi"
+}
+
+test "comments are stripped and a hash inside a string is kept" {
+    // Kept inside the quotes, then refused as a pattern character rather than cut as a comment.
+    expect_config_error(single([("forbidden_for", "[\"a#b\"]")]))
+    let cfg = parse_config(join(["# top\n", single([("forbidden_for", "[\"a-b\"] # trailing")])]))?
+    assert cfg.providers[0].forbidden[0] == "a-b"
+}
+
+test "every missing provider field fails closed" {
+    let full = single([])
+    let keys: Vec<str> = [
+        "enabled", "cap_eur", "stop_frac", "hold_eur", "spent_eur", "inflight",
+        "breaker_state", "cooldown_until", "forbidden_for",
+    ]
+    for key in keys {
+        let cut = std.text.join(full.split("\n"), "\n").replace("\n$key = ", "\n# $key = ")
+        assert cut != full
+        expect_config_error(cut)
+    }
+}
+
+test "malformed money and counters fail closed" {
+    let values: Vec<str> = ["-1", "+1", "1e3", "abc", ".5", "5.", "1.1234567", "\"10\"", "nan", "inf", "1000001", "1,5", "1_000"]
+    for v in values {
+        expect_config_error(single([("cap_eur", v.clone())]))
+        expect_config_error(single([("spent_eur", v.clone())]))
+        expect_config_error(single([("hold_eur", v.clone())]))
+    }
+    expect_config_error(single([("stop_frac", "1.000001")]))
+    expect_config_error(single([("inflight", "1.5")]))
+    expect_config_error(single([("inflight", "-1")]))
+    expect_config_error(single([("cooldown_until", "soon")]))
+    expect_config_error(single([("enabled", "yes")]))
+    expect_config_error(single([("breaker_state", "\"ajar\"")]))
+    expect_config_error(single([("breaker_state", "closed")]))
+    expect_config_error(single([("forbidden_for", "\"acme\"")]))
+    expect_config_error(single([("forbidden_for", "[acme]")]))
+    expect_config_error(single([("forbidden_for", "[\"\"]")]))
+    expect_config_error(single([("forbidden_for", "[\"a\", , \"b\"]")]))
+    expect_config_error(single([("forbidden_for", "[\"caf\u{e9}\"]")]))
+}
+
+test "structural errors fail closed" {
+    let ok = section("claude", [])
+    expect_config_error("")
+    expect_config_error("cap_eur = 1\n")
+    expect_config_error(join([ok.clone(), "cap_eur = 99\n"]))
+    expect_config_error(join([ok.clone(), ok.clone()]))
+    expect_config_error(join([ok.clone(), "forbiden_for = []\n"]))
+    expect_config_error(join([ok.clone(), "just words\n"]))
+    expect_config_error(join([ok.clone(), "[order\n"]))
+    expect_config_error(join([ok.clone(), "[extra]\na = 1\n"]))
+    expect_config_error(section("gemini", []))
+    expect_config_error(join([ok.clone(), "[providers.gemini]\n"]))
+    expect_config_error(join([ok.clone(), "[providers.codex]\n"]))
+    expect_config_error(join([ok.clone(), "[extra]\n"]))
+    expect_config_error(single([("forbidden_for", "[\"acme/*\"]")]))
+    expect_config_error(single([("forbidden_for", "[\" acme\"]")]))
+    expect_config_error(with_order(ok, "[\"codex\"]"))
+    expect_config_error(with_order(ok, "[\"claude\", \"claude\"]"))
+    expect_config_error(join([ok.clone(), "[order]\ncooking = [\"claude\"]\n"]))
+}
+
+test "budget boundary is inclusive and exact" {
+    // stop = 9.0; committed = spent + 0.5
+    let at = ask(single([("spent_eur", "8.5")]), 0)?
+    assert at.contains("\"provider\":\"claude\"")
+    assert at.contains("\"headroom\":0,")
+    assert ask(single([("spent_eur", "8.51")]), 0)?.contains("\"reason\":\"budget\"")
+    assert ask(single([("spent_eur", "8.500001")]), 0)?.contains("\"reason\":\"budget\"")
+    assert ask(single([("spent_eur", "8.499999")]), 0)?.contains("\"headroom\":0.000001,")
+}
+
+test "in-flight holds count against the cap" {
+    // (17 + 1) * 0.5 = 9.0 fits, one more does not.
+    assert ask(single([("inflight", "17")]), 0)?.contains("\"provider\":\"claude\"")
+    assert ask(single([("inflight", "18")]), 0)?.contains("\"reason\":\"budget\"")
+}
+
+test "a zero cap or zero stop fraction is never eligible" {
+    assert ask(single([("cap_eur", "0"), ("hold_eur", "0")]), 0)?.contains("\"reason\":\"cap_zero\"")
+    assert ask(single([("stop_frac", "0")]), 0)?.contains("\"reason\":\"budget\"")
+}
+
+test "open breaker turns half-open exactly at cooldown" {
+    let text = single([("breaker_state", "\"open\""), ("cooldown_until", "1000")])
+    assert ask(text, 999)?.contains("\"reason\":\"breaker_open\"")
+    let at = ask(text, 1000)?
+    assert at.contains("\"reason\":\"half_open_trial\"")
+    assert at.contains("\"breaker\":\"half-open\"")
+    assert ask(text, 1001)?.contains("\"breaker\":\"half-open\"")
+}
+
+test "half-open allows only one trial" {
+    let stored = single([("breaker_state", "\"half-open\""), ("inflight", "1")])
+    assert ask(stored, 0)?.contains("\"reason\":\"half_open_trial_in_flight\"")
+    let cooled = single([("breaker_state", "\"open\""), ("cooldown_until", "5"), ("inflight", "1")])
+    assert ask(cooled, 9)?.contains("\"reason\":\"half_open_trial_in_flight\"")
+}
+
+test "forbidden_for matches owner and repo without case" {
+    let owner = single([("forbidden_for", "[\"ACME\"]")])
+    assert ask(owner, 0)?.contains("\"reason\":\"forbidden_for:acme\"")
+    let repo = parse_config(single([("forbidden_for", "[\"secret\"]")]))?
+    assert route(repo, "code", "me", "Top-SECRET-thing", 0)?.provider == ""
+    assert route(repo, "code", "me", "public", 0)?.provider == "claude"
+    let both = parse_config(single([("forbidden_for", "[\"acme/vault\"]")]))?
+    assert route(both, "code", "Acme", "Vault", 0)?.provider == ""
+    assert route(both, "code", "acme", "web", 0)?.provider == "claude"
+}
+
+test "guarded providers are blocked when the repo is unknown" {
+    let cfg = parse_config(single([("forbidden_for", "[\"secret\"]")]))?
+    let d = route(cfg, "code", "me", "", 0)?
+    assert d.provider == ""
+    assert d.skipped[0].reason == "forbidden_for:repo_unknown"
+    assert route(parse_config(single([]))?, "code", "me", "", 0)?.provider == "claude"
+}
+
+test "repo guard is reported before budget and breaker" {
+    let text = single([
+        ("forbidden_for", "[\"acme\"]"), ("spent_eur", "100"), ("breaker_state", "\"open\""),
+        ("cooldown_until", "9999"), ("enabled", "false"),
+    ])
+    assert ask(text, 0)?.contains("\"reason\":\"forbidden_for:acme\"")
+}
+
+test "full fallback chain reports every skip in order" {
+    let sections = join([
+        section("claude", [("forbidden_for", "[\"acme\"]")]),
+        section("codex", [("enabled", "false")]),
+        section("deepseek", [("breaker_state", "\"open\""), ("cooldown_until", "50")]),
+        section("kimi", [("spent_eur", "9")]),
+        section("grok", [("spent_eur", "1.25")]),
+    ])
+    let text = with_order(sections, "[\"claude\", \"codex\", \"deepseek\", \"kimi\", \"grok\"]")
+    let want: str = "{\"provider\":\"grok\",\"reason\":\"first_eligible\",\"headroom\":7.25,\"breaker\":\"closed\",\"skipped\":[{\"provider\":\"claude\",\"reason\":\"forbidden_for:acme\"},{\"provider\":\"codex\",\"reason\":\"disabled\"},{\"provider\":\"deepseek\",\"reason\":\"breaker_open\"},{\"provider\":\"kimi\",\"reason\":\"budget\"}]}"
+    assert ask(text, 10)? == want
+}
+
+test "no eligible provider yields null" {
+    let got = ask(single([("enabled", "false")]), 0)?
+    assert got == "{\"provider\":null,\"reason\":\"no_eligible_provider\",\"headroom\":null,\"breaker\":null,\"skipped\":[{\"provider\":\"claude\",\"reason\":\"disabled\"}]}"
+}
+
+priv fn expect_route_error(kind: str, owner: str, repo: str) fails { ConfigError } {
+    let cfg = parse_config(single([]))?
+    let refused = try {
+        let _ = route(cfg, kind, owner, repo, 0)?
+        false
+    } catch {
+        RouteError { .. } => true,
+    }
+    assert refused
+}
+
+test "bad kind, owner or repo is refused" {
+    expect_route_error("plan", "acme", "app")?
+    expect_route_error("nope", "acme", "app")?
+    expect_route_error("code", "", "app")?
+    expect_route_error("code", "acme/x", "app")?
+    expect_route_error("code", "acme", "a b")?
+    expect_route_error("code", "\u{e9}", "app")?
+}
+
+test "status reports the stored ledger" {
+    let got = status_json(parse_config(single([("spent_eur", "8.51")]))?)
+    assert got.contains("\"stop_eur\":9,\"spent_eur\":8.51,\"inflight\":0,\"within_budget\":false")
+}
+
+test "largest accepted values do not overflow" {
+    let text = single([
+        ("cap_eur", "1000000"), ("stop_frac", "1"), ("hold_eur", "1000000"),
+        ("spent_eur", "1000000"), ("inflight", "1000000"),
+    ])
+    assert ask(text, 0)?.contains("\"reason\":\"budget\"")
+}

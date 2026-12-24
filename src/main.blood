@@ -1,0 +1,134 @@
+namespace bloodbot
+
+priv const VERSION: str = "0.1.0"
+
+priv const USAGE: str = "usage:\n  blood-bot version\n  blood-bot status --config <path>\n  blood-bot route --config <path> --kind <kind> --owner <owner> [--repo <repo>] [--now <epoch>]\n  blood-bot run-tools --script <path.jsonl>\n"
+
+priv struct Flags {
+    config: str
+    kind: str
+    owner: str
+    repo: str
+    now: str
+    script: str
+}
+
+pub struct UsageError {
+    msg: str
+}
+
+priv fn set_flag(mut slot: str, name: str, value: str) fails { UsageError } {
+    if slot.len() > 0 { fail UsageError { msg: "repeated flag $name" } }
+    if value.len() == 0 { fail UsageError { msg: "empty value for $name" } }
+    slot = value.clone()
+}
+
+/// Parses `--name value` pairs after the verb. `allowed` lists the flags the verb takes.
+priv fn parse_flags(args: Vec<str>, allowed: Vec<str>) -> Flags fails { UsageError } {
+    let f = Flags { config: "", kind: "", owner: "", repo: "", now: "", script: "" }
+    let i: u64 = 1
+    while i < args.len() {
+        let name: str = args[i].clone()
+        if !allowed.contains(name) { fail UsageError { msg: "unknown argument $name" } }
+        if i + 1 >= args.len() { fail UsageError { msg: "missing value for $name" } }
+        if name == "--config" { set_flag(mut f.config, name, args[i + 1])? }
+        if name == "--kind" { set_flag(mut f.kind, name, args[i + 1])? }
+        if name == "--owner" { set_flag(mut f.owner, name, args[i + 1])? }
+        if name == "--repo" { set_flag(mut f.repo, name, args[i + 1])? }
+        if name == "--now" { set_flag(mut f.now, name, args[i + 1])? }
+        if name == "--script" { set_flag(mut f.script, name, args[i + 1])? }
+        i += 2
+    }
+    f
+}
+
+priv fn need(value: str, name: str) fails { UsageError } {
+    if value.len() == 0 { fail UsageError { msg: "$name is required" } }
+}
+
+priv fn load_config(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { line: 0, msg: "cannot read config file" },
+        std.Malformed { .. } => fail ConfigError { line: 0, msg: "config is not valid UTF-8" },
+    }
+    parse_config(text)?
+}
+
+priv fn now_or_wall(text: str) -> u64 needs { std.sys.Clock } fails { UsageError } {
+    if text.len() == 0 { return (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail UsageError { msg: "--now must be an epoch in seconds" },
+        std.Overflow { .. } => fail UsageError { msg: "--now is too large" },
+    }
+}
+
+/// Runs one command and returns the exit code: 0 ok, 1 config or I/O error, 2 usage or no provider.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, ConfigError, RouteError, UsageError } {
+    if args.len() == 0 { fail UsageError { msg: "missing command" } }
+    let verb: str = args[0].clone()
+    if verb == "version" {
+        let _ = parse_flags(args, [])?
+        std.sys.Stdio.write_out("blood-bot $VERSION\n")?
+        return 0
+    }
+    if verb == "status" {
+        let f = parse_flags(args, ["--config"])?
+        need(f.config, "--config")?
+        let cfg = load_config(f.config)?
+        let out = status_json(cfg)
+        std.sys.Stdio.write_out("$out\n")?
+        return 0
+    }
+    if verb == "route" {
+        let f = parse_flags(args, ["--config", "--kind", "--owner", "--repo", "--now"])?
+        need(f.config, "--config")?
+        need(f.kind, "--kind")?
+        need(f.owner, "--owner")?
+        let now = now_or_wall(f.now)?
+        let cfg = load_config(f.config)?
+        let d = route(cfg, f.kind, f.owner, f.repo, now)?
+        let out = decision_json(d)
+        std.sys.Stdio.write_out("$out\n")?
+        return if d.provider.len() == 0 { 2 } else { 0 }
+    }
+    if verb == "run-tools" {
+        let f = parse_flags(args, ["--script"])?
+        need(f.script, "--script")?
+        let text = try {
+            std.sys.Fs.read_text(f.script)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+            std.Malformed { .. } => fail UsageError { msg: "script is not valid UTF-8" },
+        }
+        run_script(text)?
+        return 0
+    }
+    fail UsageError { msg: "unknown command $verb" }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    try {
+        run(std.os.args())?
+    } catch {
+        UsageError { msg } => {
+            std.sys.Stdio.eprintln("error: $msg\n$USAGE")
+            2
+        }
+        ConfigError { line, msg } => {
+            std.sys.Stdio.eprintln("config error (line $line): $msg")
+            1
+        }
+        RouteError { msg } => {
+            std.sys.Stdio.eprintln("route error: $msg")
+            1
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("io error: $path: ${std.sys.IoKind.message(kind)}")
+            1
+        }
+    }
+}

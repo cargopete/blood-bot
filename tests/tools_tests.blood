@@ -1,0 +1,83 @@
+namespace bloodbot
+
+/// The result line without the timing field, so it can be compared exactly.
+priv fn stable(line: str) -> str fails { std.json.Bad, NotFound } {
+    let v = std.json.Value.parse(line)?
+    let ok = if v.get("ok")?.as_bool() is .Some(b) && b { "true" } else { "false" }
+    assert v.get("elapsed_us")?.is_number()
+    let id = std.json.Value.encode(v.get("id")?)
+    let result = std.json.Value.encode(v.get("result")?)
+    "$id $ok $result"
+}
+
+priv fn call_tool(line: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.json.Bad, NotFound } {
+    stable(exec_line(line))?
+}
+
+priv fn expect_refused(line: str, message: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.json.Bad, NotFound } {
+    let got = call_tool(line)?
+    assert got.contains("false {\"error\":\"$message")
+}
+
+test "ten call batch returns the expected results in order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodbot")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        std.sys.write_text("$root/a.txt", "hi\n")?
+        std.sys.Fs.make_dir_all("$root/sub")?
+        assert call_tool(r#"{"id":1,"tool":"echo","args":{"value":"x"}}"#)? == "1 true \"x\""
+        assert call_tool(r#"{"id":"two","tool":"echo","args":{"value":{"b":[1,true,null]}}}"#)? ==
+            "\"two\" true {\"b\":[1,true,null]}"
+        assert call_tool("{\"id\":3,\"tool\":\"read_file\",\"args\":{\"path\":\"$root/a.txt\"}}")? ==
+            "3 true {\"bytes\":3,\"content\":\"hi\\n\"}"
+        assert call_tool("{\"id\":4,\"tool\":\"list_dir\",\"args\":{\"path\":\"$root\"}}")? ==
+            "4 true {\"entries\":[{\"name\":\"a.txt\",\"kind\":\"file\"},{\"name\":\"sub\",\"kind\":\"dir\"}]}"
+        assert call_tool("{\"id\":5,\"tool\":\"stat_file\",\"args\":{\"path\":\"$root/a.txt\"}}")? ==
+            "5 true {\"kind\":\"file\",\"len\":3}"
+        assert call_tool(r#"{"id":6,"tool":"mcp_frame","args":{"method":"tools/list","id":7,"params":{}}}"#)? ==
+            "6 true {\"frame\":\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":7,\\\"method\\\":\\\"tools/list\\\",\\\"params\\\":{}}\\n\"}"
+        assert call_tool(r#"{"id":7,"tool":"mcp_frame","args":{"method":"notifications/initialized"}}"#)? ==
+            "7 true {\"frame\":\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"method\\\":\\\"notifications/initialized\\\"}\\n\"}"
+        assert call_tool(r#"{"id":8,"tool":"shell","args":{"command":"echo","args":["a b","$HOME;id"]}}"#)? ==
+            "8 true {\"exit_code\":0,\"stdout\":\"a b $$HOME;id\\n\",\"stderr\":\"\"}"
+        assert call_tool(r#"{"id":9,"tool":"shell","args":{"command":"true"}}"#)? ==
+            "9 true {\"exit_code\":0,\"stdout\":\"\",\"stderr\":\"\"}"
+        assert call_tool(r#"{"id":10,"tool":"shell","args":{"command":"false"}}"#)? ==
+            "10 true {\"exit_code\":1,\"stdout\":\"\",\"stderr\":\"\"}"
+    }
+}
+
+test "bad calls are reported per line and never run" {
+    provide { std.sys.Host } {
+        assert call_tool("not json")? == "null false {\"error\":\"invalid JSON\"}"
+        expect_refused("[1]", "missing string argument: tool")?
+        expect_refused(r#"{"id":1,"args":{}}"#, "missing string argument: tool")?
+        expect_refused(r#"{"id":1,"tool":"echo"}"#, "missing args object")?
+        expect_refused(r#"{"id":1,"tool":"echo","args":[]}"#, "args must be an object")?
+        expect_refused(r#"{"id":1,"tool":"echo","args":{}}"#, "missing argument: value")?
+        expect_refused(r#"{"id":1,"tool":"rm","args":{}}"#, "unknown tool: rm")?
+        expect_refused(r#"{"id":1,"tool":"shell","args":{"command":"sh","args":["-c","id"]}}"#, "command not allowlisted: sh")?
+        expect_refused(r#"{"id":1,"tool":"shell","args":{"command":"/bin/echo"}}"#, "command not allowlisted: /bin/echo")?
+        expect_refused(r#"{"id":1,"tool":"shell","args":{"command":"echo","args":"x"}}"#, "args must be an array of strings")?
+        expect_refused(r#"{"id":1,"tool":"shell","args":{"command":"echo","args":[1]}}"#, "args must be an array of strings")?
+        expect_refused(r#"{"id":1,"tool":"read_file","args":{"path":"/nonexistent/bloodbot"}}"#, "")?
+        expect_refused(r#"{"id":1,"tool":"read_file","args":{"path":"/dev/null"}}"#, "not a regular file")?
+        expect_refused(r#"{"id":1,"tool":"list_dir","args":{"path":"/nonexistent/bloodbot"}}"#, "")?
+        expect_refused(r#"{"id":1,"tool":"stat_file","args":{}}"#, "missing string argument: path")?
+        expect_refused(r#"{"id":1,"tool":"mcp_frame","args":{"method":"m","params":3}}"#, "params must be an object or array")?
+        expect_refused(r#"{"id":1,"tool":"mcp_frame","args":{"method":"m","id":{}}}"#, "id must be a string or number")?
+    }
+}
+
+test "read_file refuses files over 1 MiB" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodbot")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path().clone()
+        let big = std.bytes.Bytes.new()
+        for _ in 0..1_048_577u64 { big.push_byte('a') }
+        std.sys.Fs.write("$root/big", std.bytes.Bytes.into_vec(move big))?
+        expect_refused("{\"id\":1,\"tool\":\"read_file\",\"args\":{\"path\":\"$root/big\"}}", "file larger than 1 MiB")?
+    }
+}

@@ -1,0 +1,259 @@
+namespace bloodbot
+
+priv const MAX_READ: u64 = 1_048_576
+
+priv const SHELL_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// A tool call that could not be carried out; becomes `ok:false` in the output line.
+pub struct ToolError {
+    msg: str
+}
+
+priv fn refuse(msg: str) -> ToolError {
+    ToolError { msg: msg.clone() }
+}
+
+priv fn str_arg(args: std.json.Value, key: str) -> str fails { ToolError } {
+    let got: Option<str> = match args.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    match got {
+        .Some(s) => s.clone(),
+        .None => fail refuse("missing string argument: $key"),
+    }
+}
+
+priv fn kind_name(k: std.sys.FileKind) -> str {
+    match k {
+        std.sys.FileKind.File => "file",
+        std.sys.FileKind.Dir => "dir",
+        std.sys.FileKind.Symlink => "symlink",
+        std.sys.FileKind.Other => "other",
+    }
+}
+
+priv fn io_message(e: std.sys.IoError) -> str {
+    std.sys.IoKind.message(e.kind)
+}
+
+priv fn read_file(args: std.json.Value) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = str_arg(args, "path")?
+    let text = try {
+        // Refuse FIFOs and devices, which could block or never end.
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if !(st.kind is .File) { fail refuse("not a regular file") }
+        if st.len > MAX_READ { fail refuse("file larger than 1 MiB") }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail refuse(io_message(std.sys.io(kind, p))),
+        std.Malformed { .. } => fail refuse("file is not valid UTF-8"),
+        ToolError { msg } => fail ToolError { msg: msg },
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"bytes\":")
+    o.push_u64(text.len())
+    o.push_str(",\"content\":")
+    std.json.push_str(mut o, text)
+    o.push_byte('}')
+    text_of(move o)
+}
+
+priv fn list_dir(args: std.json.Value) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = str_arg(args, "path")?
+    let entries = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail refuse(io_message(std.sys.io(kind, p))),
+    }
+    entries.sort_by({ a, b => a.name.cmp(b.name) })
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"entries\":[")
+    for i in 0..entries.len() {
+        if i > 0 { o.push_byte(',') }
+        o.push_str("{\"name\":")
+        std.json.push_str(mut o, entries[i].name)
+        o.push_str(",\"kind\":")
+        std.json.push_str(mut o, kind_name(entries[i].kind))
+        o.push_byte('}')
+    }
+    o.push_str("]}")
+    text_of(move o)
+}
+
+/// Like `lstat`: a symlink is reported as a symlink, not followed.
+priv fn stat_file(args: std.json.Value) -> str needs { std.sys.Fs } fails { ToolError } {
+    let path = str_arg(args, "path")?
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail refuse(io_message(std.sys.io(kind, p))),
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"kind\":")
+    std.json.push_str(mut o, kind_name(st.kind))
+    o.push_str(",\"len\":")
+    o.push_u64(st.len)
+    o.push_byte('}')
+    text_of(move o)
+}
+
+priv fn echo(args: std.json.Value) -> str fails { ToolError } {
+    match args.get_view("value") {
+        .Some(v) => std.json.Value.encode(v),
+        .None => fail refuse("missing argument: value"),
+    }
+}
+
+/// Builds one newline-terminated JSON-RPC 2.0 message, the MCP stdio framing.
+/// With no `id` argument the message is a notification.
+priv fn mcp_frame(args: std.json.Value) -> str fails { ToolError } {
+    let method = str_arg(args, "method")?
+    let msg = std.bytes.Bytes.new()
+    msg.push_str("{\"jsonrpc\":\"2.0\"")
+    if args.get_view("id") is .Some(id) {
+        if !id.is_number() && !id.is_str() { fail refuse("id must be a string or number") }
+        msg.push_str(",\"id\":")
+        msg.push_str(std.json.Value.encode(id))
+    }
+    msg.push_str(",\"method\":")
+    std.json.push_str(mut msg, method)
+    if args.get_view("params") is .Some(params) {
+        if !params.is_object() && !params.is_array() { fail refuse("params must be an object or array") }
+        msg.push_str(",\"params\":")
+        msg.push_str(std.json.Value.encode(params))
+    }
+    msg.push_str("}\n")
+    let frame = text_of(move msg)
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"frame\":")
+    std.json.push_str(mut o, frame)
+    o.push_byte('}')
+    text_of(move o)
+}
+
+/// Absolute paths only, so `PATH` cannot substitute a different program.
+priv fn allowed_program(name: str) -> str fails { ToolError } {
+    if name == "echo" { return "/bin/echo" }
+    if name == "pwd" { return "/bin/pwd" }
+    if name == "uname" { return "/usr/bin/uname" }
+    if name == "true" { return "/usr/bin/true" }
+    if name == "false" { return "/usr/bin/false" }
+    fail refuse("command not allowlisted: $name")
+}
+
+/// Runs an allowlisted program directly (no shell), with a five second timeout.
+priv fn shell(args: std.json.Value) -> str needs { std.sys.Process } fails { ToolError } {
+    let name = str_arg(args, "command")?
+    let program = allowed_program(name)?
+    let cmd = std.sys.command(program)
+    if args.get_view("args") is .Some(list) {
+        if !list.is_array() { fail refuse("args must be an array of strings") }
+        for i in 0..list.len() {
+            let item: Option<str> = match list.at_view(i) {
+                .Some(v) => v.as_str(),
+                .None => .None,
+            }
+            match item {
+                .Some(s) => std.sys.arg(mut cmd, s),
+                .None => fail refuse("args must be an array of strings"),
+            }
+        }
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.timeout(mut cmd, SHELL_TIMEOUT_NS)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail refuse(io_message(std.sys.io(kind, p))),
+    }
+    if out.timed_out { fail refuse("command timed out") }
+    let code: u8 = match out.status {
+        std.sys.Exit.Code { code } => code,
+        _ => fail refuse("command killed by a signal"),
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"exit_code\":")
+    o.push_u64(code.to_u64())
+    o.push_str(",\"stdout\":")
+    std.json.push_str(mut o, out.stdout)
+    o.push_str(",\"stderr\":")
+    std.json.push_str(mut o, out.stderr)
+    o.push_byte('}')
+    text_of(move o)
+}
+
+priv fn dispatch(tool: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    if tool == "read_file" { return read_file(args)? }
+    if tool == "list_dir" { return list_dir(args)? }
+    if tool == "stat_file" { return stat_file(args)? }
+    if tool == "echo" { return echo(args)? }
+    if tool == "mcp_frame" { return mcp_frame(args)? }
+    if tool == "shell" { return shell(args)? }
+    fail refuse("unknown tool: $tool")
+}
+
+/// Runs the call in `call`, returning the result JSON.
+priv fn run_call(call: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let tool = str_arg(call, "tool")?
+    match call.get_view("args") {
+        .Some(args) => {
+            if !args.is_object() { fail refuse("args must be an object") }
+            dispatch(tool, args)?
+        }
+        .None => fail refuse("missing args object"),
+    }
+}
+
+priv fn result_line(id: str, ok: bool, elapsed_us: u64, result: str) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"id\":")
+    o.push_str(id)
+    o.push_str(if ok { ",\"ok\":true" } else { ",\"ok\":false" })
+    o.push_str(",\"elapsed_us\":")
+    o.push_u64(elapsed_us)
+    o.push_str(",\"result\":")
+    o.push_str(result)
+    o.push_byte('}')
+    text_of(move o)
+}
+
+priv fn error_json(msg: str) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"error\":")
+    std.json.push_str(mut o, msg)
+    o.push_byte('}')
+    text_of(move o)
+}
+
+/// Executes one JSONL tool call and returns its JSONL result (no trailing newline).
+pub fn exec_line(line: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let id: str = "null"
+    let ok = true
+    let result = try {
+        let call = std.json.Value.parse(line)?
+        if call.get_view("id") is .Some(v) && (v.is_number() || v.is_str()) { id = std.json.Value.encode(v) }
+        run_call(call)?
+    } catch {
+        std.json.Bad { .. } => {
+            ok = false
+            error_json("invalid JSON")
+        }
+        ToolError { msg } => {
+            ok = false
+            error_json(msg)
+        }
+    }
+    result_line(id, ok, (std.sys.Clock.now() - start) / 1000, result)
+}
+
+/// Runs every non-blank line of `script` in order, writing one result line per call.
+pub fn run_script(script: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    for line in script.lines() {
+        if line.trim().len() == 0 { continue }
+        let out = exec_line(line)
+        std.sys.Stdio.write_out("$out\n")?
+    }
+}
