@@ -1,0 +1,67 @@
+# Example router config. Money is in EUR with at most six decimals.
+# A call is eligible only if spent_eur + (inflight + 1) * hold_eur <= cap_eur * stop_frac.
+# forbidden_for: case-insensitive substrings of "owner/repo". A guarded provider is
+# also skipped when the route call gives no --repo.
+
+[providers.claude]
+enabled = true
+cap_eur = 100
+stop_frac = 0.9
+hold_eur = 1.5
+spent_eur = 89.5
+inflight = 0
+breaker_state = "closed"
+cooldown_until = 0
+forbidden_for = []
+
+[providers.codex]
+enabled = true
+cap_eur = 40
+stop_frac = 0.9
+hold_eur = 0.75
+spent_eur = 12.4
+inflight = 1
+breaker_state = "open"
+cooldown_until = 1800000000
+forbidden_for = []
+
+[providers.deepseek]
+enabled = true
+cap_eur = 20
+stop_frac = 0.8
+hold_eur = 0.1
+spent_eur = 3
+inflight = 0
+breaker_state = "closed"
+cooldown_until = 0
+forbidden_for = ["acme/private", "secret"]
+
+[providers.kimi]
+enabled = true
+cap_eur = 15
+stop_frac = 0.9
+hold_eur = 0.2
+spent_eur = 1.25
+inflight = 0
+breaker_state = "closed"
+cooldown_until = 0
+forbidden_for = ["acme/private"]
+
+[providers.grok]
+enabled = false
+cap_eur = 10
+stop_frac = 0.9
+hold_eur = 0.25
+spent_eur = 0
+inflight = 0
+breaker_state = "closed"
+cooldown_until = 0
+forbidden_for = []
+
+[order]
+code = ["claude", "codex", "deepseek", "kimi", "grok"]
+plan = ["claude", "codex", "deepseek"]
+review = ["codex", "claude", "grok"]
+research = ["grok", "kimi", "deepseek", "claude"]
+bulk = ["deepseek", "kimi"]
+quick = ["kimi", "deepseek", "grok"]

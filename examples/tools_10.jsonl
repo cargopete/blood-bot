@@ -1,0 +1,10 @@
+{"id":1,"tool":"read_file","args":{"path":"examples/router.toml"}}
+{"id":2,"tool":"list_dir","args":{"path":"examples"}}
+{"id":3,"tool":"stat_file","args":{"path":"examples/router.toml"}}
+{"id":4,"tool":"echo","args":{"value":"hello"}}
+{"id":5,"tool":"echo","args":{"value":{"n":[1,2,3],"ok":true}}}
+{"id":6,"tool":"mcp_frame","args":{"method":"initialize","id":1,"params":{"protocolVersion":"2024-11-05"}}}
+{"id":7,"tool":"mcp_frame","args":{"method":"notifications/initialized"}}
+{"id":8,"tool":"shell","args":{"command":"echo","args":["ten","calls"]}}
+{"id":9,"tool":"shell","args":{"command":"uname","args":["-s"]}}
+{"id":10,"tool":"shell","args":{"command":"pwd"}}
