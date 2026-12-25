@@ -13,7 +13,7 @@ Single-binary, sub-5ms cold-start local AI agent daemon and multi-LLM router wri
 
 - **M0**: Repository scaffold, architecture, security boundaries, and verification checklist.
 - **M1**: Pure-Blood `blood-bot` binary: TOML/JSON config parser, multi-LLM router (`route`, `status`, `check`) with budget caps + circuit breakers, local tool dispatcher (`exec`, `run-tools`), and honest cold-start/RSS/tool-dispatch benchmarks vs Python/Node.
-- **M2**: Live LLM provider HTTP clients (Anthropic, OpenAI/Codex, DeepSeek, Kimi, xAI/Grok) + streaming tool-call loop + MCP stdio client.
+- **M2**: Live OpenAI-compatible streaming client with failover, tool-call loop and local HTTP daemon. An MCP stdio client is not included yet.
 - **M3**: Cron/routine scheduler daemon + drop-in replacement for fleet `router.py` + Raspberry Pi 4 ARM64 release binary.
 
 ## Quick start
@@ -66,6 +66,58 @@ Exit codes: 0 routed, 2 usage error or no eligible provider, 1 config, route or 
 M1 limits: `read_file`, `list_dir` and `stat_file` accept any path the process user can access, so
 only run scripts you trust. Only `shell` has a wall-clock timeout.
 
+## Live chat and daemon (M2)
+
+```sh
+export DEEPSEEK_API_KEY=...   # named by api_key_env in the config
+/tmp/blood-bot chat --config examples/blood-bot.toml --prompt "hello" --stream
+/tmp/blood-bot daemon --config examples/blood-bot.toml --listen 127.0.0.1:7777
+curl -s -H 'Content-Type: application/json' -d '{"prompt":"hello"}' http://127.0.0.1:7777/v1/chat
+```
+
+Any OpenAI-compatible Chat Completions endpoint works. A provider with a `base_url` needs only
+`cap_eur` and `model`; `api_key_env`, `cost_per_1k_tokens_cents` and `timeout_ms` are optional.
+Providers are tried in `order.<kind>` (`--kind`, default `code`), or in file order when there is no
+such entry. HTTP 429, 5xx, connection errors, timeouts and malformed answers open that provider's
+breaker for 30 s and the same request moves to the next one. Other 4xx answers are returned as
+errors. A stream that breaks after text was printed is not retried.
+
+`GET /health` and `GET /status` report uptime, RSS, and the ledger and breaker state.
+`POST /v1/chat` answers 402 without any upstream call when the budget is the only thing blocking.
+
+Upstream calls go through `/usr/bin/curl` (Blood 0.0.22 std is used for the local server only).
+The URL, key and body are passed on curl's stdin, never on its command line.
+
+Limits:
+
+- Spend and breaker state live in memory. A restart or a new `chat` run starts from the config.
+- The budget is checked before each call, so one call can overshoot the cap by its own cost.
+  Set `hold_eur` to the largest expected call cost to prevent that.
+- Token counts come from the provider's `usage`; without it they are estimated from bytes.
+- The daemon has no authentication, binds `127.0.0.1` only, refuses requests with an `Origin`
+  header, and serves one connection at a time.
+- The model is offered `echo`, `shell` and `mcp_frame`. `chat --allow-fs` also offers `read_file`,
+  `list_dir` and `stat_file`, which can send any readable file to the provider. The daemon never
+  offers them.
+- Providers with `forbidden_for` patterns are skipped, because a chat names no repository.
+
+## M2 measurements
+
+Reproduce with `bash scripts/bench.sh`. Measured 2026-12-24 on the ThinkPad (Linux 6.12.94,
+i9-13980HX), against a loopback mock provider. Shared host, so expect variation.
+
+| Measure | Value |
+|---|---|
+| binary size | 867712 bytes |
+| cold start (`version`, n=50, median) | 0.57 ms |
+| 10-tool batch (n=50, median) | 2.70 ms |
+| daemon start to first `/health` (n=20, median) | 1.69 ms |
+| daemon idle `VmRSS` | 2420 KiB |
+| daemon `VmRSS` after 20 tool-loop chats | 2536 KiB |
+| `/health` latency p50 / p95 (n=500) | 0.197 / 0.316 ms |
+
+RSS covers the daemon only, not the short-lived `curl` child.
+
 ## Benchmarks
 
 Reproduce with `bash bench/compare.sh` (set `TIME_BIN` if GNU time is not at `/usr/bin/time`; on the
@@ -103,8 +155,20 @@ node            33.11      38.97                  47580
 
 Blood enforces OS capabilities at compile time via `needs` clauses:
 
-- `src/config.blood`, `src/router.blood`, and `src/output.blood` have **zero `needs` clauses**. The compiler proves that config parsing, policy/forbidden-repo gating, budget cap math, circuit-breaker transitions, and output serialization cannot touch the filesystem, network, clock, environment, or child processes.
-- Every OS capability (`std.sys.Fs`, `std.sys.Process`, `std.sys.Clock`, `std.sys.Env`, `std.sys.Stdio`) is isolated to the two edge modules `src/main.blood` and `src/tools.blood` (verify directly with `grep -rn "needs " src/`).
+| Module | `needs` | Role |
+|---|---|---|
+| `src/config.blood` | none | config parsing |
+| `src/router.blood` | none | policy gate, budget caps, circuit breaker, failover selection |
+| `src/output.blood` | none | JSON serialization |
+| `src/protocol.blood` | none | chat request builder, JSON/SSE/tool-call parsing, HTTP/1.1 framing |
+| `src/llm.blood` | `Fs`, `Process`, `Clock`, `Env`, `Stdio` | `curl` child process, API key lookup, tool loop |
+| `src/daemon.blood` | `Net`, `Fs`, `Process`, `Clock`, `Env`, `Stdio` | loopback TCP server |
+| `src/tools.blood` | `Fs`, `Process`, `Clock`, `Stdio` | local tools |
+| `src/main.blood` | `Fs`, `Process`, `Clock`, `Env`, `Stdio`, `Net` | CLI wiring |
+
+The first four modules cannot touch the filesystem, network, clock, environment or child processes,
+and the compiler checks this. Verify with
+`grep -rn "needs " src/config.blood src/router.blood src/output.blood src/protocol.blood` (no output).
 
 ## Docs
 

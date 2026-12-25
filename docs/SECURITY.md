@@ -4,3 +4,6 @@
 - Provider policy rules (`forbidden_for`, `fathom_patterns`) are enforced before provider selection and fail closed on parse errors.
 - Budget caps fail closed: corrupt or unreadable spend ledgers block paid providers rather than falling through.
 - Tool execution enforces explicit allowlists and per-call wall-clock timeouts.
+- API keys are read from the environment at call time and passed to `curl` on stdin, not in argv.
+- The daemon is unauthenticated: it binds loopback only, requires `Content-Type: application/json` and refuses `Origin` headers. Any local user can still spend the budget.
+- File tools are withheld from the model unless `chat --allow-fs` is given.

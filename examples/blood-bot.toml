@@ -1,0 +1,26 @@
+# LLM providers for `chat` and `daemon`. Money is in EUR, the token price in cents.
+# Only cap_eur, base_url and model are required for a callable provider.
+# Keys are read from the environment variable named by api_key_env, never from this file.
+
+[providers.deepseek]
+cap_eur = 5
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+model = "deepseek-chat"
+cost_per_1k_tokens_cents = 0.05
+timeout_ms = 60000
+
+[providers.openrouter]
+cap_eur = 5
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+model = "openai/gpt-4o-mini"
+cost_per_1k_tokens_cents = 0.06
+
+[providers.ollama]
+cap_eur = 1
+base_url = "http://127.0.0.1:11434/v1"
+model = "llama3.2"
+
+[order]
+code = ["deepseek", "openrouter", "ollama"]
