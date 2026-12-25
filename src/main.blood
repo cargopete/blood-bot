@@ -1,8 +1,8 @@
 namespace bloodbot
 
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.2.0"
 
-priv const USAGE: str = "usage:\n  blood-bot version\n  blood-bot status --config <path>\n  blood-bot route --config <path> --kind <kind> --owner <owner> [--repo <repo>] [--now <epoch>]\n  blood-bot run-tools --script <path.jsonl>\n"
+priv const USAGE: str = "usage:\n  blood-bot version\n  blood-bot status --config <path>\n  blood-bot route --config <path> --kind <kind> --owner <owner> [--repo <repo>] [--now <epoch>]\n  blood-bot run-tools --script <path.jsonl>\n  blood-bot chat --config <path> --prompt <text> [--stream] [--max-steps N] [--json] [--kind <kind>] [--allow-fs]\n  blood-bot daemon --config <path> --listen 127.0.0.1:<port>\n"
 
 priv struct Flags {
     config: str
@@ -11,6 +11,12 @@ priv struct Flags {
     repo: str
     now: str
     script: str
+    prompt: str
+    max_steps: str
+    listen: str
+    stream: str
+    json: str
+    allow_fs: str
 }
 
 pub struct UsageError {
@@ -25,11 +31,18 @@ priv fn set_flag(mut slot: str, name: str, value: str) fails { UsageError } {
 
 /// Parses `--name value` pairs after the verb. `allowed` lists the flags the verb takes.
 priv fn parse_flags(args: Vec<str>, allowed: Vec<str>) -> Flags fails { UsageError } {
-    let f = Flags { config: "", kind: "", owner: "", repo: "", now: "", script: "" }
+    let f = Flags { config: "", kind: "", owner: "", repo: "", now: "", script: "", prompt: "", max_steps: "", listen: "", stream: "", json: "", allow_fs: "" }
     let i: u64 = 1
     while i < args.len() {
         let name: str = args[i].clone()
         if !allowed.contains(name) { fail UsageError { msg: "unknown argument $name" } }
+        if name == "--stream" || name == "--json" || name == "--allow-fs" {
+            if name == "--stream" { set_flag(mut f.stream, name, "on")? }
+            if name == "--json" { set_flag(mut f.json, name, "on")? }
+            if name == "--allow-fs" { set_flag(mut f.allow_fs, name, "on")? }
+            i += 1
+            continue
+        }
         if i + 1 >= args.len() { fail UsageError { msg: "missing value for $name" } }
         if name == "--config" { set_flag(mut f.config, name, args[i + 1])? }
         if name == "--kind" { set_flag(mut f.kind, name, args[i + 1])? }
@@ -37,6 +50,9 @@ priv fn parse_flags(args: Vec<str>, allowed: Vec<str>) -> Flags fails { UsageErr
         if name == "--repo" { set_flag(mut f.repo, name, args[i + 1])? }
         if name == "--now" { set_flag(mut f.now, name, args[i + 1])? }
         if name == "--script" { set_flag(mut f.script, name, args[i + 1])? }
+        if name == "--prompt" { set_flag(mut f.prompt, name, args[i + 1])? }
+        if name == "--max-steps" { set_flag(mut f.max_steps, name, args[i + 1])? }
+        if name == "--listen" { set_flag(mut f.listen, name, args[i + 1])? }
         i += 2
     }
     f
@@ -67,7 +83,7 @@ priv fn now_or_wall(text: str) -> u64 needs { std.sys.Clock } fails { UsageError
 }
 
 /// Runs one command and returns the exit code: 0 ok, 1 config or I/O error, 2 usage or no provider.
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, ConfigError, RouteError, UsageError } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Net } fails { std.sys.IoError, ConfigError, RouteError, UsageError, DaemonError } {
     if args.len() == 0 { fail UsageError { msg: "missing command" } }
     let verb: str = args[0].clone()
     if verb == "version" {
@@ -107,10 +123,51 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
         run_script(text)?
         return 0
     }
+    if verb == "chat" {
+        let f = parse_flags(args, ["--config", "--prompt", "--stream", "--max-steps", "--json", "--kind", "--allow-fs"])?
+        need(f.config, "--config")?
+        need(f.prompt, "--prompt")?
+        let steps: u64 = 4
+        if f.max_steps.len() > 0 {
+            steps = try {
+                std.num.parse_u64(f.max_steps)?
+            } catch {
+                std.Malformed { .. } => fail UsageError { msg: "--max-steps must be a number" },
+                std.Overflow { .. } => fail UsageError { msg: "--max-steps is too large" },
+            }
+        }
+        if steps == 0 || steps > 32 { fail UsageError { msg: "--max-steps must be 1 to 32" } }
+        let cfg = load_config(f.config)?
+        let opts = ChatOptions {
+            kind: if f.kind.len() > 0 { f.kind.clone() } else { "code" },
+            max_steps: steps,
+            stream: f.stream.len() > 0,
+            allow_fs: f.allow_fs.len() > 0,
+        }
+        let result = chat(mut cfg, f.prompt, opts)
+        if opts.stream {
+            std.sys.Stdio.write_out("\n")?
+        } else if f.json.len() == 0 && result.reply.len() > 0 {
+            std.sys.Stdio.write_out("${result.reply}\n")?
+        }
+        let tail = if f.json.len() > 0 { chat_json(result) } else { footer(result) }
+        std.sys.Stdio.write_out("$tail\n")?
+        if result.status == 200 { return 0 }
+        std.sys.Stdio.eprintln("error: ${result.error}")
+        return if result.status == 402 || result.status == 503 { 2 } else { 1 }
+    }
+    if verb == "daemon" {
+        let f = parse_flags(args, ["--config", "--listen"])?
+        need(f.config, "--config")?
+        need(f.listen, "--listen")?
+        let cfg = load_config(f.config)?
+        serve(mut cfg, f.listen)?
+        return 0
+    }
     fail UsageError { msg: "unknown command $verb" }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
     try {
         run(std.os.args())?
     } catch {
@@ -120,6 +177,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
         }
         ConfigError { line, msg } => {
             std.sys.Stdio.eprintln("config error (line $line): $msg")
+            1
+        }
+        DaemonError { msg } => {
+            std.sys.Stdio.eprintln("daemon error: $msg")
             1
         }
         RouteError { msg } => {
