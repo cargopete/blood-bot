@@ -1,0 +1,339 @@
+namespace bloodbot
+
+/// Largest HTTP request head and body the daemon accepts.
+priv const MAX_HEAD: u64 = 16_384
+priv const MAX_BODY: u64 = 1_048_576
+
+pub struct ProtocolError {
+    msg: str
+}
+
+pub struct ToolCall {
+    id: str
+    name: str
+    args: str
+}
+
+/// One model turn, filled from a whole response or from SSE chunks.
+pub struct Reply {
+    content: str
+    finish: str
+    tokens: u64
+    calls: Vec<ToolCall>
+    done: bool
+}
+
+pub struct HttpRequest {
+    method: str
+    path: str
+    content_type: str
+    origin: str
+    body: str
+}
+
+pub enum Framing {
+    Incomplete
+    Bad
+    TooLarge
+    Ready { req: HttpRequest }
+}
+
+pub struct ChatRequest {
+    prompt: str
+    max_steps: u64
+}
+
+pub fn empty_reply() -> Reply {
+    Reply { content: "", finish: "", tokens: 0, calls: [], done: false }
+}
+
+priv fn quote(s: str) -> str {
+    let o = std.bytes.Bytes.new()
+    std.json.push_str(mut o, s)
+    utf8(move o)
+}
+
+priv fn utf8(move b: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// The string at `key`, or "" when absent or not a string.
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    let got: Option<str> = match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+    match got {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn uint_at(v: std.json.Value, key: str) -> u64 {
+    let got: Option<u64> = match v.get_view(key) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+    got ?? 0
+}
+
+pub fn user_message(prompt: str) -> str {
+    let q = quote(prompt)
+    "{\"role\":\"user\",\"content\":$q}"
+}
+
+pub fn assistant_message(r: Reply) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"role\":\"assistant\",\"content\":")
+    std.json.push_str(mut o, r.content)
+    o.push_str(",\"tool_calls\":[")
+    for i in 0..r.calls.len() {
+        if i > 0 { o.push_byte(',') }
+        o.push_str("{\"id\":")
+        std.json.push_str(mut o, r.calls[i].id)
+        o.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+        std.json.push_str(mut o, r.calls[i].name)
+        o.push_str(",\"arguments\":")
+        std.json.push_str(mut o, r.calls[i].args)
+        o.push_str("}}")
+    }
+    o.push_str("]}")
+    utf8(move o)
+}
+
+pub fn tool_message(id: str, result: str) -> str {
+    let i = quote(id)
+    let c = quote(result)
+    "{\"role\":\"tool\",\"tool_call_id\":$i,\"content\":$c}"
+}
+
+priv fn spec(name: str, about: str, properties: str) -> str {
+    "{\"type\":\"function\",\"function\":{\"name\":\"$name\",\"description\":\"$about\",\"parameters\":{\"type\":\"object\",\"properties\":{$properties}}}}"
+}
+
+/// The tools offered to the model. File tools are offered only on request.
+pub fn tool_specs(allow_fs: bool) -> str {
+    let path = "\"path\":{\"type\":\"string\"}"
+    let specs: Vec<str> = [
+        spec("echo", "Return the value unchanged", "\"value\":{}"),
+        spec("shell", "Run echo, pwd, uname, true or false", "\"command\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"),
+        spec("mcp_frame", "Build an MCP JSON-RPC frame", "\"method\":{\"type\":\"string\"},\"params\":{\"type\":\"object\"}"),
+    ]
+    if allow_fs {
+        specs.push(spec("read_file", "Read a UTF-8 file", path))
+        specs.push(spec("list_dir", "List a directory", path))
+        specs.push(spec("stat_file", "Stat a path", path))
+    }
+    let all = std.text.join(specs, ",")
+    "[$all]"
+}
+
+/// The `/v1/chat/completions` request body. `messages` are encoded JSON objects.
+pub fn request_json(model: str, messages: Vec<str>, stream: bool, tools: str) -> str {
+    let m = quote(model)
+    let all = std.text.join(messages, ",")
+    let tail = if stream { "true,\"stream_options\":{\"include_usage\":true}" } else { "false" }
+    "{\"model\":$m,\"messages\":[$all],\"tools\":$tools,\"stream\":$tail}"
+}
+
+/// The JSONL line handed to the local tool loop. `echo_tool` is an alias of `echo`.
+pub fn tool_line(call: ToolCall) -> str fails { ProtocolError } {
+    let args = try {
+        std.json.Value.encode(std.json.Value.parse(if call.args.len() == 0 { "{}" } else { call.args })?)
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError { msg: "tool arguments are not JSON" },
+    }
+    let id = quote(call.id)
+    let name = quote(if call.name == "echo_tool" { "echo" } else { call.name })
+    "{\"id\":$id,\"tool\":$name,\"args\":$args}"
+}
+
+/// Whether the model may call `name` with the given file access.
+pub fn tool_offered(name: str, allow_fs: bool) -> bool {
+    if name == "echo" || name == "echo_tool" || name == "shell" || name == "mcp_frame" { return true }
+    allow_fs && (name == "read_file" || name == "list_dir" || name == "stat_file")
+}
+
+/// Merges `tool_calls` fragments from a message or a delta into `r`.
+priv fn merge_calls(mut r: Reply, holder: std.json.Value) fails { ProtocolError } {
+    if holder.get_view("tool_calls") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(c) {
+                let at = if c.get_view("index") is .Some(_) { uint_at(c, "index") } else { i }
+                if at > 31 { fail ProtocolError { msg: "too many tool calls" } }
+                let need = at + 1
+                for _ in r.calls.len()..need {
+                    r.calls.push(ToolCall { id: "", name: "", args: "" })
+                }
+                let id = text_at(c, "id")
+                if id.len() > 0 { r.calls[at].id = id }
+                if c.get_view("function") is .Some(f) {
+                    let name = text_at(f, "name")
+                    if name.len() > 0 { r.calls[at].name = name }
+                    let part = text_at(f, "arguments")
+                    r.calls[at].args.push(part)
+                    if r.calls[at].args.len() > MAX_BODY { fail ProtocolError { msg: "tool arguments too large" } }
+                }
+            }
+        }
+    }
+}
+
+/// Applies one response object, returning the text it added.
+priv fn apply_object(mut r: Reply, text: str, part: str) -> str fails { ProtocolError } {
+    let v = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError { msg: "malformed JSON from provider" },
+    }
+    if v.get_view("error") is .Some(e) && !e.is_null() { fail ProtocolError { msg: "provider returned an error object" } }
+    if v.get_view("usage") is .Some(u) {
+        let total = uint_at(u, "total_tokens")
+        if total > 0 { r.tokens = total }
+    }
+    let added: str = ""
+    let seen = false
+    if v.get_view("choices") is .Some(choices) {
+        if choices.at_view(0) is .Some(choice) {
+            let why = text_at(choice, "finish_reason")
+            if why.len() > 0 { r.finish = why }
+            if choice.get_view(part) is .Some(m) {
+                seen = true
+                added = text_at(m, "content")
+                r.content.push(added)
+                merge_calls(mut r, m)?
+            }
+        }
+    }
+    if part == "message" && !seen { fail ProtocolError { msg: "response has no message" } }
+    added
+}
+
+/// Parses a non-streaming chat completion.
+pub fn parse_response(body: str) -> Reply fails { ProtocolError } {
+    let r = empty_reply()
+    let _ = apply_object(mut r, body, "message")?
+    r.done = true
+    r
+}
+
+/// Applies one complete SSE line. Comments, blank lines and other fields are ignored.
+pub fn apply_sse_line(mut r: Reply, line: str) -> str fails { ProtocolError } {
+    if !line.starts_with("data:") { return "" }
+    let rest: view str = line[5..line.len()]
+    let data: str = rest.trim().clone()
+    if data == "[DONE]" {
+        r.done = true
+        return ""
+    }
+    let added = apply_object(mut r, data, "delta")?
+    if r.finish.len() > 0 { r.done = true }
+    added
+}
+
+priv fn find_head_end(raw: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 3 < raw.len {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' { return i }
+        i += 1
+    }
+    raw.len
+}
+
+priv fn length_of(s: str) -> u64 fails { ProtocolError } {
+    if s.len() == 0 || s.len() > 9 { fail ProtocolError { msg: "bad length" } }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { fail ProtocolError { msg: "bad length" } }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+priv fn frame(raw: [u8]) -> Framing fails { ProtocolError, std.Malformed } {
+    let end = find_head_end(raw)
+    if end == raw.len {
+        return if raw.len > MAX_HEAD { Framing.TooLarge } else { Framing.Incomplete }
+    }
+    if end > MAX_HEAD { return Framing.TooLarge }
+    let head = std.bytes.to_str(raw[0..end])?
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { return Framing.Bad }
+    let length: u64 = 0
+    let lengths: u64 = 0
+    let content_type: str = ""
+    let origin: str = ""
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        let colon = try {
+            line.find(":")?
+        } catch {
+            NotFound { .. } => return Framing.Bad,
+        }
+        let n: view str = line[0..colon]
+        let v: view str = line[colon + 1..line.len()]
+        let name = std.text.ascii_lower_str(n.to_owned())
+        let value: str = v.trim().clone()
+        if name == "content-length" {
+            length = length_of(value)?
+            lengths += 1
+        }
+        if name == "transfer-encoding" { return Framing.Bad }
+        if name == "content-type" { content_type = std.text.ascii_lower_str(value) }
+        if name == "origin" { origin = value.clone() }
+    }
+    if lengths > 1 { return Framing.Bad }
+    if length > MAX_BODY { return Framing.TooLarge }
+    let start = end + 4
+    if raw.len - start < length { return Framing.Incomplete }
+    let body = std.bytes.to_str(raw[start..start + length])?
+    Framing.Ready {
+        req: HttpRequest { method: first[0].clone(), path: first[1].clone(), content_type: content_type, origin: origin, body: body },
+    }
+}
+
+/// Frames the bytes received so far on one connection.
+pub fn parse_http(raw: [u8]) -> Framing {
+    try {
+        frame(raw)?
+    } catch {
+        ProtocolError { .. } => Framing.Bad,
+        std.Malformed { .. } => Framing.Bad,
+    }
+}
+
+priv fn reason_phrase(status: u64) -> str {
+    if status == 200 { return "OK" }
+    if status == 400 { return "Bad Request" }
+    if status == 402 { return "Payment Required" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 413 { return "Content Too Large" }
+    if status == 502 { return "Bad Gateway" }
+    "Service Unavailable"
+}
+
+pub fn http_response(status: u64, body: str) -> str {
+    let why = reason_phrase(status)
+    let n = body.len()
+    "HTTP/1.1 $status $why\r\nContent-Type: application/json\r\nContent-Length: $n\r\nConnection: close\r\n\r\n$body"
+}
+
+/// The `POST /v1/chat` body. Streaming is not offered over the daemon.
+pub fn parse_chat_body(body: str) -> ChatRequest fails { ProtocolError } {
+    let v = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError { msg: "invalid JSON" },
+    }
+    let prompt = text_at(v, "prompt")
+    if prompt.len() == 0 { fail ProtocolError { msg: "prompt is required" } }
+    if v.get_view("stream") is .Some(s) && s.as_bool() is .Some(on) && on {
+        fail ProtocolError { msg: "stream is not supported by the daemon" }
+    }
+    let steps = uint_at(v, "max_steps")
+    if steps > 32 { fail ProtocolError { msg: "max_steps must be at most 32" } }
+    ChatRequest { prompt: prompt, max_steps: if steps == 0 { 4 } else { steps } }
+}

@@ -75,3 +75,62 @@ pub fn status_json(cfg: Config) -> str {
     o.push_str("]}")
     text_of(move o)
 }
+
+/// The outcome of one chat request. `status` is the HTTP status the daemon answers with.
+pub struct ChatResult {
+    status: u64
+    error: str
+    provider: str
+    failovers: u64
+    reply: str
+    tool_calls: Vec<str>
+    latency_ms: u64
+    remaining_cents: u64
+}
+
+pub fn chat_json(r: ChatResult) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str(if r.status == 200 { "{\"ok\":true" } else { "{\"ok\":false,\"error\":" })
+    if r.status != 200 { std.json.push_str(mut o, r.error) }
+    o.push_str(",\"provider\":")
+    if r.provider.len() == 0 { o.push_str("null") } else { std.json.push_str(mut o, r.provider) }
+    o.push_str(",\"failovers\":")
+    o.push_u64(r.failovers)
+    o.push_str(",\"reply\":")
+    std.json.push_str(mut o, r.reply)
+    o.push_str(",\"tool_calls\":[")
+    for i in 0..r.tool_calls.len() {
+        if i > 0 { o.push_byte(',') }
+        std.json.push_str(mut o, r.tool_calls[i])
+    }
+    o.push_str("],\"latency_ms\":")
+    o.push_u64(r.latency_ms)
+    o.push_str(",\"budget_remaining_cents\":")
+    o.push_u64(r.remaining_cents)
+    o.push_byte('}')
+    text_of(move o)
+}
+
+pub fn footer(r: ChatResult) -> str {
+    "[provider=${r.provider} failovers=${r.failovers} latency_ms=${r.latency_ms} budget_remaining_cents=${r.remaining_cents}]"
+}
+
+pub fn health_json(uptime_ms: u64, rss_kib: u64, served: u64, providers: u64) -> str {
+    "{\"ok\":true,\"uptime_ms\":$uptime_ms,\"rss_kib\":$rss_kib,\"requests_served\":$served,\"providers\":$providers}"
+}
+
+pub fn daemon_status_json(cfg: Config, uptime_ms: u64, served: u64) -> str {
+    let ledger = status_json(cfg)
+    let rest: view str = ledger[1..ledger.len()]
+    let tail: str = rest.to_owned()
+    let left = remaining_cents(cfg)
+    "{\"uptime_ms\":$uptime_ms,\"requests_served\":$served,\"budget_remaining_cents\":$left,$tail"
+}
+
+pub fn error_body(msg: str) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut o, msg)
+    o.push_byte('}')
+    text_of(move o)
+}

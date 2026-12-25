@@ -24,6 +24,13 @@ pub struct Provider {
     breaker: Breaker
     cooldown_until: u64
     forbidden: Vec<str>
+    /// Empty for a ledger-only provider that cannot be called.
+    base_url: str
+    api_key_env: str
+    model: str
+    /// Micro-euros per 1000 tokens.
+    price: u64
+    timeout_ms: u64
 }
 
 pub struct KindOrder {
@@ -53,9 +60,17 @@ priv fn bad(line: u64, msg: str) fails { ConfigError } {
     fail ConfigError { line: line, msg: msg.clone() }
 }
 
-priv fn is_provider_section(section: str) -> bool {
-    section == "providers.claude" || section == "providers.codex" || section == "providers.deepseek" ||
-        section == "providers.kimi" || section == "providers.grok"
+priv fn is_known_provider(name: str) -> bool {
+    name == "claude" || name == "codex" || name == "deepseek" || name == "kimi" || name == "grok"
+}
+
+priv fn is_provider_name(section: str) -> bool {
+    if section.len() <= 10 || section.len() > 74 { return false }
+    for i in 10..section.len() {
+        let c = section.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
 }
 
 priv fn is_kind(s: str) -> bool {
@@ -99,7 +114,7 @@ priv fn entries(text: str) -> Vec<Entry> fails { ConfigError } {
             section = name.trim().clone()
             if sections.contains(section) { bad(n, "duplicate section")? }
             sections.push(section.clone())
-            if section != "order" && !(section.starts_with("providers.") && is_provider_section(section)) {
+            if section != "order" && !(section.starts_with("providers.") && is_provider_name(section)) {
                 bad(n, "unknown section or provider")?
             }
             // A marker with an empty key, so a section without keys is still validated.
@@ -208,7 +223,45 @@ priv fn field(es: Vec<Entry>, section: str, key: str) -> u64 fails { ConfigError
 
 priv fn known_provider_key(k: str) -> bool {
     k == "enabled" || k == "cap_eur" || k == "stop_frac" || k == "hold_eur" || k == "spent_eur" ||
-        k == "inflight" || k == "breaker_state" || k == "cooldown_until" || k == "forbidden_for"
+        k == "inflight" || k == "breaker_state" || k == "cooldown_until" || k == "forbidden_for" ||
+        k == "base_url" || k == "api_key_env" || k == "model" || k == "cost_per_1k_tokens_cents" || k == "timeout_ms"
+}
+
+priv fn has(es: Vec<Entry>, section: str, key: str) -> bool {
+    for i in 0..es.len() {
+        if es[i].section == section && es[i].key == key { return true }
+    }
+    false
+}
+
+/// The entries with ledger defaults added for a callable provider, so only `cap_eur`,
+/// `base_url` and `model` are mandatory there.
+priv fn with_defaults(es: Vec<Entry>, section: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for e in es {
+        if e.section == section { out.push(Entry { line: e.line, section: e.section.clone(), key: e.key.clone(), value: e.value.clone() }) }
+    }
+    if !has(es, section, "base_url") { return out }
+    let defaults: Vec<(str, str)> = [
+        ("enabled", "true"),
+        ("stop_frac", "1"),
+        ("hold_eur", "0.000001"),
+        ("spent_eur", "0"),
+        ("inflight", "0"),
+        ("breaker_state", "\"closed\""),
+        ("cooldown_until", "0"),
+        ("forbidden_for", "[]"),
+    ]
+    for d in defaults {
+        if !has(es, section, d.0) { out.push(Entry { line: 0, section: section.clone(), key: d.0.clone(), value: d.1.clone() }) }
+    }
+    out
+}
+
+priv fn optional_string(es: Vec<Entry>, section: str, key: str) -> str fails { ConfigError } {
+    if !has(es, section, key) { return "" }
+    let i = field(es, section, key)?
+    parse_string(es[i].value, es[i].line)?
 }
 
 priv fn build_provider(es: Vec<Entry>, section: str, name: str) -> Provider fails { ConfigError } {
@@ -245,8 +298,31 @@ priv fn build_provider(es: Vec<Entry>, section: str, name: str) -> Provider fail
         if !valid_pattern(pat) { bad(es[f].line, "forbidden_for patterns take only letters, digits, - _ . and /")? }
         forbidden.push(std.text.ascii_lower_str(pat))
     }
+    let base_url = optional_string(es, section, "base_url")?
+    let api_key_env = optional_string(es, section, "api_key_env")?
+    let model = optional_string(es, section, "model")?
+    if base_url.len() > 0 {
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) { bad(0, "base_url must be http:// or https://")? }
+        if model.len() == 0 { bad(0, "base_url requires a model")? }
+    }
+    let price: u64 = 0
+    if has(es, section, "cost_per_1k_tokens_cents") {
+        let at = field(es, section, "cost_per_1k_tokens_cents")?
+        price = parse_micro(es[at].value, es[at].line)? / 100
+    }
+    let timeout_ms: u64 = 60_000
+    if has(es, section, "timeout_ms") {
+        let at = field(es, section, "timeout_ms")?
+        timeout_ms = parse_uint(es[at].value, es[at].line, 3_600_000)?
+        if timeout_ms == 0 { bad(es[at].line, "timeout_ms must be positive")? }
+    }
     Provider {
         name: name.clone(),
+        base_url: base_url,
+        api_key_env: api_key_env,
+        model: model,
+        price: price,
+        timeout_ms: timeout_ms,
         enabled: enabled,
         cap: cap,
         stop_ppm: stop_ppm,
@@ -282,7 +358,9 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         let name: str = tail.to_owned()
         if e.key.len() > 0 && !known_provider_key(e.key) { bad(e.line, "unknown provider key")? }
         if seen.contains(name) { continue }
-        providers.push(build_provider(es, e.section, name)?)
+        if !is_known_provider(name) && !has(es, e.section, "base_url") { bad(e.line, "unknown section or provider")? }
+        let own = with_defaults(es, e.section)
+        providers.push(build_provider(own, e.section, name)?)
         seen.push(name)
     }
     if providers.len() == 0 { bad(0, "no providers configured")? }
