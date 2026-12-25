@@ -193,6 +193,7 @@ pub fn chat(mut cfg: Config, prompt: str, opts: ChatOptions) -> ChatResult needs
     let messages: Vec<str> = [user_message(prompt)]
     let tools = tool_specs(opts.allow_fs)
     let tried: Vec<str> = []
+    let failed: Vec<Failure> = []
     let used: Vec<str> = []
     let provider: str = ""
     let text: str = ""
@@ -230,6 +231,7 @@ pub fn chat(mut cfg: Config, prompt: str, opts: ChatOptions) -> ChatResult needs
                 break
             }
             record_failure(mut cfg, i, now_s())
+            failed.push(Failure { provider: name.clone(), http: got.status })
             tried.push(name)
             if got.streamed {
                 // Part of the answer is already on screen; another provider would repeat it.
@@ -266,5 +268,6 @@ pub fn chat(mut cfg: Config, prompt: str, opts: ChatOptions) -> ChatResult needs
         tool_calls: used,
         latency_ms: (std.sys.Clock.now() - start) / 1_000_000,
         remaining_cents: remaining_cents(cfg),
+        failed: failed,
     }
 }

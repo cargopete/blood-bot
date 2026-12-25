@@ -109,6 +109,22 @@ test "http framing edge cases are refused" {
     assert http_response(200, "{}").ends_with("Content-Length: 2\r\nConnection: close\r\n\r\n{}")
 }
 
+test "only the daemon's own page may send an origin" {
+    assert origin_allowed("", "7777")
+    assert origin_allowed("http://127.0.0.1:7777", "7777")
+    assert origin_allowed("http://localhost:7777", "7777")
+    for other in ["null", "http://evil.example", "http://127.0.0.1:7778", "https://127.0.0.1:7777", "http://127.0.0.1:7777.evil.example"] {
+        assert !origin_allowed(other, "7777")
+    }
+}
+
+test "the console is served as self-contained html" {
+    let page = html_response(UI_HTML)
+    assert page.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n")
+    assert page.contains("Blood Bot Console")
+    assert !UI_HTML.contains("https://")
+}
+
 test "chat body defaults and limits" {
     let ask = parse_chat_body(r#"{"prompt":"x"}"#)?
     assert ask.max_steps == 4
@@ -127,6 +143,7 @@ test "failover skips a tripped provider until the cooldown ends" {
     let cfg = llm_config()?
     assert pick_chat(cfg, "code", 100, []).index == 0
     record_failure(mut cfg, 0, 100)
+    assert cfg.providers[0].failures == 1
     assert pick_chat(cfg, "code", 101, []).index == 1
     assert pick_chat(cfg, "code", 130, []).index == 0
     assert !pick_chat(cfg, "code", 101, ["b"]).found

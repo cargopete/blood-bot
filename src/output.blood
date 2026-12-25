@@ -70,6 +70,9 @@ pub fn status_json(cfg: Config) -> str {
         std.json.push_str(mut o, breaker_name(cfg.providers[i].breaker))
         o.push_str(",\"cooldown_until\":")
         o.push_u64(cfg.providers[i].cooldown_until)
+        o.push_str(",\"failures\":")
+        o.push_u64(cfg.providers[i].failures)
+        o.push_str(if cfg.providers[i].base_url.len() > 0 { ",\"callable\":true" } else { ",\"callable\":false" })
         o.push_byte('}')
     }
     o.push_str("]}")
@@ -77,6 +80,12 @@ pub fn status_json(cfg: Config) -> str {
 }
 
 /// The outcome of one chat request. `status` is the HTTP status the daemon answers with.
+/// A provider call that failed and opened its breaker. `http` is 0 when nothing answered.
+pub struct Failure {
+    provider: str
+    http: u64
+}
+
 pub struct ChatResult {
     status: u64
     error: str
@@ -86,6 +95,7 @@ pub struct ChatResult {
     tool_calls: Vec<str>
     latency_ms: u64
     remaining_cents: u64
+    failed: Vec<Failure>
 }
 
 pub fn chat_json(r: ChatResult) -> str {
@@ -107,7 +117,16 @@ pub fn chat_json(r: ChatResult) -> str {
     o.push_u64(r.latency_ms)
     o.push_str(",\"budget_remaining_cents\":")
     o.push_u64(r.remaining_cents)
-    o.push_byte('}')
+    o.push_str(",\"failed\":[")
+    for i in 0..r.failed.len() {
+        if i > 0 { o.push_byte(',') }
+        o.push_str("{\"provider\":")
+        std.json.push_str(mut o, r.failed[i].provider)
+        o.push_str(",\"http\":")
+        o.push_u64(r.failed[i].http)
+        o.push_byte('}')
+    }
+    o.push_str("]}")
     text_of(move o)
 }
 

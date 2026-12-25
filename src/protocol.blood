@@ -321,6 +321,17 @@ pub fn http_response(status: u64, body: str) -> str {
     "HTTP/1.1 $status $why\r\nContent-Type: application/json\r\nContent-Length: $n\r\nConnection: close\r\n\r\n$body"
 }
 
+/// The console page. The policy blocks every off-origin load and any framing.
+pub fn html_response(body: str) -> str {
+    let n = body.len()
+    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: $n\r\nConnection: close\r\n\r\n$body"
+}
+
+/// True for a request with no `Origin`, or one sent by the page this daemon served on `port`.
+pub fn origin_allowed(origin: str, port: str) -> bool {
+    origin.len() == 0 || origin == "http://127.0.0.1:$port" || origin == "http://localhost:$port"
+}
+
 /// The `POST /v1/chat` body. Streaming is not offered over the daemon.
 pub fn parse_chat_body(body: str) -> ChatRequest fails { ProtocolError } {
     let v = try {
