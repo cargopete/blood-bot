@@ -3,7 +3,7 @@
 Run from repo root with `$HOME/.blood/bin` on `PATH`:
 
 1. `blood check`
-2. `blood test` (M2: 33 tests, none refused or skipped)
+2. `blood test` (M2: 35 tests, none refused or skipped)
 3. `blood lint` (0 findings)
 4. `blood build -o /tmp/blood-bot`
 5. CLI smoke test:
@@ -21,6 +21,6 @@ Run from repo root with `$HOME/.blood/bin` on `PATH`:
    - `git grep -c $'\u2014'` prints nothing.
    - `git log --format=%B | grep -ciE 'co-authored-by|generated with'` prints 0.
 9. Benchmark check: run `bash bench/compare.sh` and compare with the table in `README.md`.
-10. M2 end to end: `bash scripts/test_m2_e2e.sh` prints `M2 e2e: 5/5 passed` (needs `python3` and `curl`).
+10. M2 end to end: `bash scripts/test_m2_e2e.sh` prints `M2 e2e: 6/6 passed` (needs `python3` and `curl`).
 11. M2 measurements: `bash scripts/bench.sh`, compare with the table in `README.md`.
-12. `grep -rn "needs " src/config.blood src/router.blood src/output.blood src/protocol.blood` prints nothing.
+12. `grep -rn "needs " src/config.blood src/router.blood src/output.blood src/protocol.blood src/ui.blood` prints nothing.

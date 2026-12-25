@@ -82,6 +82,10 @@ such entry. HTTP 429, 5xx, connection errors, timeouts and malformed answers ope
 breaker for 30 s and the same request moves to the next one. Other 4xx answers are returned as
 errors. A stream that breaks after text was printed is not retried.
 
+`GET /` (alias `GET /ui`) is a built-in web console compiled into the binary (`src/ui.blood`): chat,
+tool calls, failover and budget alerts, breaker cards and live RSS. It loads nothing from outside
+the daemon. Open `http://127.0.0.1:7777/` once the daemon is up. Replies appear when complete.
+
 `GET /health` and `GET /status` report uptime, RSS, and the ledger and breaker state.
 `POST /v1/chat` answers 402 without any upstream call when the budget is the only thing blocking.
 
@@ -94,8 +98,8 @@ Limits:
 - The budget is checked before each call, so one call can overshoot the cap by its own cost.
   Set `hold_eur` to the largest expected call cost to prevent that.
 - Token counts come from the provider's `usage`; without it they are estimated from bytes.
-- The daemon has no authentication, binds `127.0.0.1` only, refuses requests with an `Origin`
-  header, and serves one connection at a time.
+- The daemon has no authentication, binds `127.0.0.1` only, refuses any `Origin` but its own
+  console's, and serves one connection at a time, so a running chat pauses the console's polling.
 - The model is offered `echo`, `shell` and `mcp_frame`. `chat --allow-fs` also offers `read_file`,
   `list_dir` and `stat_file`, which can send any readable file to the provider. The daemon never
   offers them.
@@ -103,18 +107,18 @@ Limits:
 
 ## M2 measurements
 
-Reproduce with `bash scripts/bench.sh`. Measured 2026-12-24 on the ThinkPad (Linux 6.12.94,
+Reproduce with `bash scripts/bench.sh`. Measured 2026-12-25 on the ThinkPad (Linux 6.12.94,
 i9-13980HX), against a loopback mock provider. Shared host, so expect variation.
 
 | Measure | Value |
 |---|---|
-| binary size | 867712 bytes |
+| binary size | 880000 bytes |
 | cold start (`version`, n=50, median) | 0.57 ms |
-| 10-tool batch (n=50, median) | 2.70 ms |
-| daemon start to first `/health` (n=20, median) | 1.69 ms |
-| daemon idle `VmRSS` | 2420 KiB |
-| daemon `VmRSS` after 20 tool-loop chats | 2536 KiB |
-| `/health` latency p50 / p95 (n=500) | 0.197 / 0.316 ms |
+| 10-tool batch (n=50, median) | 2.94 ms |
+| daemon start to first `/health` (n=20, median) | 1.75 ms |
+| daemon idle `VmRSS` | 2464 KiB |
+| daemon `VmRSS` after 20 tool-loop chats | 2564 KiB |
+| `/health` latency p50 / p95 (n=500) | 0.210 / 0.306 ms |
 
 RSS covers the daemon only, not the short-lived `curl` child.
 
@@ -161,14 +165,15 @@ Blood enforces OS capabilities at compile time via `needs` clauses:
 | `src/router.blood` | none | policy gate, budget caps, circuit breaker, failover selection |
 | `src/output.blood` | none | JSON serialization |
 | `src/protocol.blood` | none | chat request builder, JSON/SSE/tool-call parsing, HTTP/1.1 framing |
+| `src/ui.blood` | none | the console page as one string constant |
 | `src/llm.blood` | `Fs`, `Process`, `Clock`, `Env`, `Stdio` | `curl` child process, API key lookup, tool loop |
 | `src/daemon.blood` | `Net`, `Fs`, `Process`, `Clock`, `Env`, `Stdio` | loopback TCP server |
 | `src/tools.blood` | `Fs`, `Process`, `Clock`, `Stdio` | local tools |
 | `src/main.blood` | `Fs`, `Process`, `Clock`, `Env`, `Stdio`, `Net` | CLI wiring |
 
-The first four modules cannot touch the filesystem, network, clock, environment or child processes,
+The first five modules cannot touch the filesystem, network, clock, environment or child processes,
 and the compiler checks this. Verify with
-`grep -rn "needs " src/config.blood src/router.blood src/output.blood src/protocol.blood` (no output).
+`grep -rn "needs " src/config.blood src/router.blood src/output.blood src/protocol.blood src/ui.blood` (no output).
 
 ## Docs
 

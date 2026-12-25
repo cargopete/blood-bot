@@ -104,4 +104,21 @@ rc=0
 [[ $rc == 2 ]] || fail "over budget chat exit $rc"
 [[ ! -s "$tmp/upstream.log" ]] || fail "upstream was called while over budget"
 echo "ok 5 budget"
-echo "M2 e2e: 5/5 passed"
+
+# 6: built-in console and its same-origin rule
+daemon "$tmp/ok.toml"
+for path in / /ui; do
+    code=$(curl -s -o "$tmp/ui.html" -w '%{http_code} %{content_type}' "http://127.0.0.1:$PORT$path")
+    has "$code" '200 text/html; charset=utf-8'
+    has "$(<"$tmp/ui.html")" 'Blood Bot Console'
+done
+from() { curl -s -w ' %{http_code}' -H 'Content-Type: application/json' -H "Origin: $1" -d '{"prompt":"hi"}' "http://127.0.0.1:$PORT/v1/chat"; }
+has "$(from "http://127.0.0.1:$PORT")" ' 200'
+has "$(from "http://evil.example")" ' 403'
+stop_daemon
+# The console claims these modules declare no effects.
+if grep -n "needs " src/config.blood src/router.blood src/output.blood src/protocol.blood src/ui.blood; then
+    fail "a pure module declares effects"
+fi
+echo "ok 6 console"
+echo "M2 e2e: 6/6 passed"
