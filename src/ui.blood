@@ -1,0 +1,243 @@
+namespace bloodbot
+
+/// The web console served on `GET /` and `GET /ui`. One static page, nothing loaded from elsewhere.
+/// Server data is only ever written with `textContent`.
+pub const UI_HTML: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood Bot Console</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#0B0D12;--panel:#11141B;--line:#262B38;--red:#D62828;--ok:#22C55E;--warn:#F59E0B;--text:#F2F4F8;--dim:#98A1B3;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column}
+header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:2px solid var(--red);display:flex;flex-wrap:wrap;align-items:stretch}
+.brand{padding:12px 18px;border-right:1px solid var(--line);font-size:20px;font-weight:800;letter-spacing:.02em}
+.brand b{color:var(--red)}
+.brand div{font:12px var(--mono);color:var(--dim);font-weight:400}
+.stat{padding:8px 18px;border-right:1px solid var(--line);min-width:120px}
+.label{font-size:11px;text-transform:uppercase;letter-spacing:.09em;color:var(--dim)}
+.value{font:700 24px/1.3 var(--mono);white-space:nowrap}
+.sub{font:11px var(--mono);color:var(--dim)}
+.budget{flex:1;min-width:220px;border-right:0}
+.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;margin:4px 0}
+.bar i{display:block;height:100%;width:0;background:var(--ok);transition:width .4s}
+main{flex:1;display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:14px;padding:14px;min-height:0}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;min-height:0}
+h2{font-size:12px;text-transform:uppercase;letter-spacing:.1em;color:var(--dim);padding:10px 14px;border-bottom:1px solid var(--line)}
+#log{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:10px}
+.msg{border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.you{align-self:flex-end;max-width:85%;border-color:#3A4153;background:#181C26}
+.reply{white-space:pre-wrap;overflow-wrap:anywhere;font-size:17px}
+.pills{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.pill{font:700 12px var(--mono);border:1px solid var(--line);border-radius:99px;padding:2px 10px;white-space:nowrap}
+.pill.ok{color:var(--ok);border-color:var(--ok)}
+.pill.bad{color:#fff;background:var(--red);border-color:var(--red)}
+.pill.warn{color:var(--warn);border-color:var(--warn)}
+.banner{background:rgba(214,40,40,.16);border:1px solid var(--red);border-radius:6px;padding:8px 10px;margin-bottom:8px;font:700 14px var(--mono);color:#FF8B8B}
+.blocked{background:var(--red);border-radius:6px;padding:12px;font:800 20px var(--mono);color:#fff;margin-bottom:8px}
+form{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}
+input{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--text);font:17px var(--mono);padding:11px 12px}
+input:focus{outline:2px solid var(--red)}
+button{background:var(--red);border:0;border-radius:8px;color:#fff;font:800 16px system-ui,sans-serif;padding:0 24px;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+.side{overflow:auto;display:flex;flex-direction:column;gap:14px;min-height:0}
+.side section{min-height:auto;flex:none}
+.cards{padding:10px;display:flex;flex-direction:column;gap:8px}
+.card{border:1px solid var(--line);border-radius:8px;padding:9px 12px}
+.card.open{border-color:var(--red);background:rgba(214,40,40,.09)}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.name{font:700 16px var(--mono);overflow-wrap:anywhere}
+.sandbox{padding:10px 14px;font:13px/1.7 var(--mono)}
+.sandbox h3{font-size:12px;margin-top:4px}
+.sandbox .pure{color:var(--ok)}
+.sandbox .edge{color:var(--warn)}
+code{font-family:var(--mono);text-transform:none}
+@media (max-width:800px){
+body{display:block}
+header{position:sticky}
+.brand{width:100%;border-right:0;border-bottom:1px solid var(--line)}
+.stat{flex:1;min-width:33%;padding:6px 10px}
+.value{font-size:18px}
+.budget{min-width:100%}
+main{display:flex;flex-direction:column}
+#log{min-height:240px;max-height:60vh}
+.side{overflow:visible}
+}
+</style>
+</head>
+<body>
+<header>
+<div class="brand">BLOOD<b>BOT</b><div>Blood Bot Console</div></div>
+<div class="stat"><div class="label">Binary</div><div class="value">native</div><div class="sub">single file, no npm</div></div>
+<div class="stat"><div class="label">Daemon</div><div id="live" class="value">...</div><div id="boot" class="sub">booted -</div></div>
+<div class="stat"><div class="label">Uptime</div><div id="uptime" class="value">-</div><div class="sub">since boot</div></div>
+<div class="stat"><div class="label">RSS</div><div id="rss" class="value">-</div><div id="rsskib" class="sub">GET /health</div></div>
+<div class="stat"><div class="label">Requests</div><div id="served" class="value">-</div><div class="sub">incl. console polls</div></div>
+<div class="stat budget"><div class="label">Budget remaining</div><div id="left" class="value">-</div><div class="bar"><i id="leftbar"></i></div></div>
+</header>
+<main>
+<section>
+<h2>Live agent chat and tool loop</h2>
+<div id="log" aria-live="polite"></div>
+<form id="form">
+<input id="prompt" placeholder="Ask the agent..." autocomplete="off" aria-label="Prompt">
+<button id="send" type="submit">Send</button>
+</form>
+</section>
+<div class="side">
+<section>
+<h2>Provider circuit breakers</h2>
+<div id="cards" class="cards"></div>
+</section>
+<section>
+<h2>Compiler-Enforced Sandbox (0 <code>needs</code>)</h2>
+<div class="sandbox">
+<h3 class="pure">PURE: 0 <code>needs</code> clauses: no fs, net, or exec</h3>
+<div>config.blood &middot; router.blood</div>
+<div>output.blood &middot; protocol.blood</div>
+<h3 class="edge">AUDITABLE EDGES: effects declared in signatures</h3>
+<div>llm.blood &middot; exec (curl), fs, env, clock, stdio</div>
+<div>daemon.blood &middot; net, and what llm uses</div>
+<div>tools.blood &middot; fs, exec, clock, stdio</div>
+</div>
+</section>
+</div>
+</main>
+<script>
+'use strict';
+const byId = (id) => document.getElementById(id);
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function duration(ms) {
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+  return Math.floor(s / 3600) + 'h ' + Math.floor(s / 60 % 60) + 'm';
+}
+const eur = (n) => 'EUR ' + n.toFixed(n !== 0 && n < 0.1 ? 4 : 2);
+function meter(bar, fraction, low) {
+  bar.style.width = Math.max(0, Math.min(1, fraction)) * 100 + '%';
+  bar.style.background = low ? 'var(--red)' : 'var(--ok)';
+}
+
+// The HTTP status of each provider's last failure seen by this page.
+const lastHttp = new Map();
+
+function card(p) {
+  const trial = p.breaker_state === 'half-open' || (p.breaker_state === 'open' && p.cooldown_until <= Date.now() / 1000);
+  const open = p.breaker_state === 'open' && !trial;
+  const box = el('div', open ? 'card open' : 'card');
+  const top = el('div', 'row');
+  let state = ['ok', 'CLOSED / HEALTHY'];
+  if (open) state = ['bad', 'OPEN / ' + (lastHttp.get(p.provider) || 'BREAKER') + ' TRIPPED'];
+  if (trial) state = ['warn', 'HALF-OPEN / RETRY NEXT'];
+  if (!p.enabled) state = ['warn', 'DISABLED'];
+  else if (!p.within_budget && !open) state = ['bad', 'BUDGET BLOCKED'];
+  top.append(el('span', 'name', p.provider), el('span', 'pill ' + state[0], state[1]));
+  const bar = el('div', 'bar');
+  const fill = el('i');
+  meter(fill, p.stop_eur > 0 ? p.spent_eur / p.stop_eur : 1, !p.within_budget);
+  bar.append(fill);
+  const facts = el('div', 'row sub');
+  facts.append(el('span', '', 'failures ' + p.failures), el('span', '', 'spent ' + eur(p.spent_eur) + ' / stop ' + eur(p.stop_eur)));
+  box.append(top, bar, facts);
+  return box;
+}
+
+async function getJson(path) {
+  const r = await fetch(path, {cache: 'no-store', signal: AbortSignal.timeout(4000)});
+  if (!r.ok) throw new Error(path + ' ' + r.status);
+  return r.json();
+}
+
+let busy = false;
+let polling = false;
+async function poll() {
+  if (polling || busy) return;
+  polling = true;
+  try {
+    const health = await getJson('/health');
+    const status = await getJson('/status');
+    byId('live').textContent = 'LIVE';
+    byId('live').style.color = 'var(--ok)';
+    byId('boot').textContent = 'booted ' + new Date(Date.now() - health.uptime_ms).toLocaleTimeString();
+    byId('uptime').textContent = duration(health.uptime_ms);
+    byId('rss').textContent = health.rss_kib ? (health.rss_kib / 1024).toFixed(1) + ' MiB' : 'n/a';
+    byId('rsskib').textContent = health.rss_kib + ' KiB, GET /health';
+    byId('served').textContent = status.requests_served;
+    const left = status.budget_remaining_cents / 100;
+    const total = status.providers.filter((p) => p.enabled && p.callable).reduce((sum, p) => sum + p.stop_eur, 0);
+    byId('left').textContent = eur(left) + ' / ' + eur(total);
+    meter(byId('leftbar'), total > 0 ? left / total : 0, !(total > 0) || left / total < 0.2);
+    byId('cards').replaceChildren(...status.providers.map(card));
+  } catch (e) {
+    byId('live').textContent = 'OFFLINE';
+    byId('live').style.color = 'var(--red)';
+  } finally {
+    polling = false;
+  }
+}
+
+function render(box, code, body, ms) {
+  box.replaceChildren();
+  if (code === 402) box.append(el('div', 'blocked', '402 BUDGET BLOCKED'));
+  const failed = body.failed || [];
+  for (const f of failed) lastHttp.set(f.provider, f.http || 'NO ANSWER');
+  if (failed.length) {
+    const down = failed.map((f) => f.provider + ' ' + (f.http ? f.http : 'no answer') + ' DOWN -> CIRCUIT TRIPPED').join(' -> ');
+    const next = body.failovers > 0 && body.provider ? ' -> ' + body.provider + (body.ok ? ' 200 OK' : ' FAILED') : '';
+    box.append(el('div', 'banner', down + next));
+  }
+  const pills = el('div', 'pills');
+  pills.append(el('span', 'pill ' + (code === 200 ? 'ok' : 'bad'), 'HTTP ' + code));
+  if (body.provider) pills.append(el('span', 'pill', body.provider));
+  if (body.failovers > 0) pills.append(el('span', 'pill warn', 'failovers ' + body.failovers));
+  for (const tool of body.tool_calls || []) pills.append(el('span', 'pill warn', 'tool: ' + tool));
+  pills.append(el('span', 'pill', (body.latency_ms !== undefined ? body.latency_ms : ms) + ' ms'));
+  box.append(pills);
+  if (body.reply) box.append(el('div', 'reply', body.reply));
+  if (body.error) box.append(el('div', 'reply', 'error: ' + body.error));
+}
+
+byId('form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const prompt = byId('prompt').value.trim();
+  if (!prompt || busy) return;
+  busy = true;
+  byId('send').disabled = true;
+  byId('prompt').value = '';
+  const log = byId('log');
+  const box = el('div', 'msg', 'waiting... 0.0 s');
+  log.append(el('div', 'msg you reply', prompt), box);
+  log.scrollTop = log.scrollHeight;
+  const start = performance.now();
+  const timer = setInterval(() => { box.textContent = 'waiting... ' + ((performance.now() - start) / 1000).toFixed(1) + ' s'; }, 100);
+  try {
+    const r = await fetch('/v1/chat', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({prompt: prompt})});
+    const body = await r.json();
+    clearInterval(timer);
+    render(box, r.status, body, Math.round(performance.now() - start));
+  } catch (e) {
+    clearInterval(timer);
+    box.textContent = 'request failed: ' + e.message;
+  }
+  busy = false;
+  byId('send').disabled = false;
+  log.scrollTop = log.scrollHeight;
+  poll();
+});
+
+poll();
+setInterval(poll, 2000);
+</script>
+</body>
+</html>
+"#

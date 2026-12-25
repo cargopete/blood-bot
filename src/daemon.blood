@@ -65,9 +65,9 @@ priv struct Answer {
     body: str
 }
 
-priv fn answer(mut cfg: Config, req: HttpRequest, uptime_ms: u64, served: u64) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
-    // A browser page must not be able to drive the daemon.
-    if req.origin.len() > 0 { return Answer { status: 403, body: error_body("cross-origin requests are refused") } }
+priv fn answer(mut cfg: Config, req: HttpRequest, uptime_ms: u64, served: u64, port: str) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    // Another site's page must not be able to drive the daemon.
+    if !origin_allowed(req.origin, port) { return Answer { status: 403, body: error_body("cross-origin requests are refused") } }
     if req.method == "GET" && req.path == "/health" {
         return Answer { status: 200, body: health_json(uptime_ms, rss_kib(), served, cfg.providers.len()) }
     }
@@ -90,32 +90,39 @@ priv fn answer(mut cfg: Config, req: HttpRequest, uptime_ms: u64, served: u64) -
     Answer { status: 404, body: error_body("not found") }
 }
 
-priv fn handle(mut cfg: Config, move client: std.os.Fd, uptime_ms: u64, served: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn handle(mut cfg: Config, move client: std.os.Fd, uptime_ms: u64, served: u64, port: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move client)
-    let out = match read_request(client)? {
-        Framing.Ready { req } => answer(mut cfg, req, uptime_ms, served),
-        Framing.TooLarge => Answer { status: 413, body: error_body("request too large") },
-        _ => Answer { status: 400, body: error_body("bad request") },
+    let wire = match read_request(client)? {
+        Framing.Ready { req } => {
+            if req.method == "GET" && (req.path == "/" || req.path == "/ui") {
+                html_response(UI_HTML)
+            } else {
+                let out = answer(mut cfg, req, uptime_ms, served, port)
+                http_response(out.status, out.body)
+            }
+        }
+        Framing.TooLarge => http_response(413, error_body("request too large")),
+        _ => http_response(400, error_body("bad request")),
     }
-    let wire = http_response(out.status, out.body)
     std.sys.Net.send(client, std.bytes.of_str(wire))?
 }
 
 /// Serves one connection at a time until killed. State lives in memory only.
 pub fn serve(mut cfg: Config, listen: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, DaemonError } {
     let addr = parse_listen(listen)?
+    let port: str = listen.split(":")[1].clone()
     std.sys.Process.ignore_sigpipe()
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let start = std.sys.Clock.now()
     let served: u64 = 0
-    std.sys.Stdio.eprintln("blood-bot listening on $listen")
+    std.sys.Stdio.eprintln("blood-bot listening on $listen (console: http://$listen/)")
     while true {
         let client = std.sys.Net.accept(listener)?
         served += 1
         let uptime = (std.sys.Clock.now() - start) / 1_000_000
         try {
-            handle(mut cfg, move client, uptime, served)?
+            handle(mut cfg, move client, uptime, served, port)?
         } catch {
             // One broken client must not stop the daemon.
             std.sys.IoError { .. } => std.sys.Stdio.eprintln("client connection failed"),

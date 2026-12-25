@@ -177,6 +177,7 @@ pub fn record_success(mut cfg: Config, i: u64, tokens: u64) {
 /// Opens the breaker of a provider that failed.
 pub fn record_failure(mut cfg: Config, i: u64, now: u64) {
     cfg.providers[i].breaker = Breaker.Open
+    cfg.providers[i].failures = cfg.providers[i].failures + 1
     cfg.providers[i].cooldown_until = now + COOLDOWN_S
 }
 

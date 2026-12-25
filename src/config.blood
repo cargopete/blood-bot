@@ -24,6 +24,8 @@ pub struct Provider {
     breaker: Breaker
     cooldown_until: u64
     forbidden: Vec<str>
+    /// Failed calls since this process started.
+    failures: u64
     /// Empty for a ledger-only provider that cannot be called.
     base_url: str
     api_key_env: str
@@ -332,6 +334,7 @@ priv fn build_provider(es: Vec<Entry>, section: str, name: str) -> Provider fail
         breaker: breaker,
         cooldown_until: cooldown,
         forbidden: forbidden,
+        failures: 0,
     }
 }
 
